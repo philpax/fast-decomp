@@ -6,7 +6,7 @@
 
 use std::borrow::Cow;
 
-use fd_image::{Bytes, Image, Perm, PointerSlot, SectionKind, SymbolKind};
+use fd_image::{Arch, Bytes, Image, Perm, PointerSlot, SectionKind, SymbolKind};
 
 /// A mapping: `size` bytes at `va`, the first `bytes.len()` of them from the file, the rest
 /// zero-fill.
@@ -56,12 +56,13 @@ pub struct View<'a> {
     regions: Vec<Region<'a>>,
     sections: Vec<Section<'a>>,
     slots: Cow<'a, [PointerSlot]>,
-    /// Import and ifunc slots, sorted: 8 bytes whose value only the loader knows; the import's
+    /// Import and ifunc slots, sorted: pointer-sized words whose value only the loader knows; the import's
     /// name (empty for an ifunc).
     runtime: Vec<(u64, &'a str)>,
     functions: Vec<u64>,
     symbols: Vec<Symbol<'a>>,
     image_base: u64,
+    arch: Option<Arch>,
 }
 
 /// What a pointer-sized word of the image holds once it is loaded at its preferred base.
@@ -109,6 +110,7 @@ impl<'a> View<'a> {
             functions: functions.into_iter().collect(),
             symbols,
             image_base: image.image_base(),
+            arch: Some(image.arch()),
         };
         view.finish();
         view
@@ -173,8 +175,17 @@ impl<'a> View<'a> {
         self.image_base
     }
 
+    /// The architecture of the backing image (x86-64 for synthetic views).
+    pub fn arch(&self) -> Arch {
+        self.arch.unwrap_or(Arch::X86_64)
+    }
+
+    pub fn pointer_size(&self) -> u64 {
+        self.arch().pointer_size()
+    }
+
     /// The loader rebases pointers (PE base relocations, ELF relative relocations): pointers in
-    /// data are the pointer slots. Otherwise every pointer is the raw 8 bytes.
+    /// data are the pointer slots. Otherwise every pointer is the raw word.
     pub fn relocatable(&self) -> bool {
         !self.slots.is_empty()
     }
@@ -287,7 +298,8 @@ impl<'a> View<'a> {
         if let Some(slot) = self.slots_in(va, va.saturating_add(1)).first() {
             return Some(Word::Slot(slot.target));
         }
-        self.read_u64(va).map(Word::Raw)
+        let value = if self.pointer_size() == 4 { u64::from(self.read_u32(va)?) } else { self.read_u64(va)? };
+        Some(Word::Raw(value))
     }
 
     /// The bytes from `va` to the end of the file-backed part of its mapping.
@@ -297,4 +309,36 @@ impl<'a> View<'a> {
             None => &[],
         }
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ia32_words_and_constant_reads_use_four_byte_slots() {
+        let data = [0x34, 0x12, 0, 0, 0xef, 0xbe, 0xad, 0xde, 0, 0, 0, 0];
+        let view = View { arch: Some(Arch::X86), ..View::new(0) }.with_region(
+            0x1000,
+            data.len() as u64,
+            &data,
+            Perm::R,
+        );
+        assert_eq!(view.word(0x1000), Some(Word::Raw(0x1234)));
+        assert_eq!(view.read_u64(0x1000), Some(0xdead_beef_0000_1234));
+        let view = view.with_slot(0x1000, 0x804_8200).with_import_slot(0x1008, "puts");
+        assert_eq!(view.word(0x1000), Some(Word::Slot(0x804_8200)));
+        assert_eq!(view.word(0x1008), Some(Word::Runtime("puts")));
+        let mut word = [0; 4];
+        assert!(view.read_constant(0x1000, &mut word));
+        assert_eq!(u32::from_le_bytes(word), 0x804_8200);
+        assert!(view.read_constant(0x1004, &mut word), "adjacent slots do not overlap");
+        assert_eq!(u32::from_le_bytes(word), 0xdead_beef);
+        assert!(!view.read_constant(0x1000, &mut [0; 8]));
+        assert!(!view.read_constant(0x1007, &mut [0; 2]));
+        assert!(!view.read_constant(0x100b, &mut [0; 1]));
+        assert!(Vtables::find(&view).tables.is_empty());
+    }
+
+    use crate::Vtables;
 }

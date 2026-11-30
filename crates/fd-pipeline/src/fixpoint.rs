@@ -224,6 +224,7 @@ fn same_sound_sets(a: &Summary, b: &Summary) -> bool {
         && a.writes == b.writes
         && a.clobbers == b.clobbers
         && a.noreturn == b.noreturn
+        && a.stack_cleanup == b.stack_cleanup
         && a.read_widths == b.read_widths
 }
 
@@ -254,7 +255,7 @@ pub(crate) fn recursive_calls(
     let program = session.program();
     let abi = session.abi();
     let mut allowed = fd_ir::RegSet::from_regs(abi.int_args).union(fd_ir::RegSet::from_regs(abi.vec_args));
-    if !abi.args_share_positions {
+    if session.image().abi() == fd_image::Abi::SysV {
         allowed.insert(fd_x86::regs::RAX);
     }
     let mut out = RecursionStats::default();

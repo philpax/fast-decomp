@@ -196,6 +196,8 @@ pub struct SiteData {
     pub reason: UnknownReason,
     /// `Call`: the callee does not return.
     pub noreturn: bool,
+    /// `Return`: immediate stack cleanup in addition to popping the return address.
+    pub return_pop: u16,
     reads: ListRef,
 }
 
@@ -205,20 +207,38 @@ impl SiteData {
     pub const fn call(target: Option<Va>, noreturn: bool, writes: RegSet) -> SiteData {
         let (mem, reason) = (MemEffect::ReadWrite, UnknownReason::Other);
         let clobbers = RegSet::EMPTY;
-        SiteData { target, writes, clobbers, mem, reason, noreturn, reads: ListRef::EMPTY }
+        SiteData { target, writes, clobbers, mem, reason, noreturn, return_pop: 0, reads: ListRef::EMPTY }
     }
 
     /// The site of an `Unknown` effect.
     pub const fn unknown(reason: UnknownReason, mem: MemEffect, writes: RegSet) -> SiteData {
         let clobbers = RegSet::EMPTY;
-        SiteData { target: None, writes, clobbers, mem, reason, noreturn: false, reads: ListRef::EMPTY }
+        SiteData {
+            target: None,
+            writes,
+            clobbers,
+            mem,
+            reason,
+            noreturn: false,
+            return_pop: 0,
+            reads: ListRef::EMPTY,
+        }
     }
 
     /// The site of a `Return`, `TailCall` or `IndirectJump`.
     pub const fn exit(target: Option<Va>) -> SiteData {
         let (mem, reason) = (MemEffect::None, UnknownReason::Other);
         let (writes, clobbers) = (RegSet::EMPTY, RegSet::EMPTY);
-        SiteData { target, writes, clobbers, mem, reason, noreturn: false, reads: ListRef::EMPTY }
+        SiteData {
+            target,
+            writes,
+            clobbers,
+            mem,
+            reason,
+            noreturn: false,
+            return_pop: 0,
+            reads: ListRef::EMPTY,
+        }
     }
 
     /// The same site with `clobbers` as its clobber set; those registers leave the write set,

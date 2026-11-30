@@ -21,8 +21,9 @@ struct Form {
     kind: Kind,
     /// Element type.
     ty: Ty,
-    /// The address size is 32 bits (`esi`, `edi`, `ecx`).
-    narrow: bool,
+    /// Width of the implicit address and count registers.
+    addr_ty: Ty,
+    source_segment: Register,
 }
 
 impl Lifter<'_, '_> {
@@ -51,20 +52,22 @@ impl Lifter<'_, '_> {
             M::Cmpsq => (Kind::Cmps, 64),
             _ => return Err(Bail),
         };
-        let mut narrow = None;
+        let mut addr_ty = None;
         for operand in 0..ins.op_count() {
             match ins.op_kind(operand) {
-                OpKind::MemorySegRSI | OpKind::MemoryESRDI => narrow = Some(false),
-                OpKind::MemorySegESI | OpKind::MemoryESEDI => narrow = Some(true),
+                OpKind::MemorySegRSI | OpKind::MemoryESRDI => addr_ty = Some(Ty::I64),
+                OpKind::MemorySegESI | OpKind::MemoryESEDI => addr_ty = Some(Ty::I32),
+                OpKind::MemorySegSI | OpKind::MemoryESDI => addr_ty = Some(Ty::I16),
                 OpKind::Register => {}
                 _ => return Err(Bail),
             }
         }
-        // An FS or GS override on the source is not modelled (the other segments have a zero base).
-        if matches!(ins.segment_prefix(), Register::FS | Register::GS) {
+        let source_segment = ins.segment_prefix();
+        if self.ptr_ty() == Ty::I64 && matches!(source_segment, Register::FS | Register::GS) {
             return Err(Bail);
         }
-        let form = Form { kind, ty: Ty::bits_of(bits), narrow: narrow.ok_or(Bail)? };
+        let addr_ty = addr_ty.ok_or(Bail)?;
+        let form = Form { kind, ty: Ty::bits_of(bits), addr_ty, source_segment };
         if !(ins.has_rep_prefix() || ins.has_repne_prefix()) {
             self.string_step(form);
             return Ok(());
@@ -72,7 +75,7 @@ impl Lifter<'_, '_> {
 
         // while (count != 0) { step; count -= 1; if (the comparison says stop) break; }
         let (head, body, exit) = (self.b.new_block(), self.b.new_block(), self.b.new_block());
-        if form.narrow {
+        if addr_ty == Ty::I32 && self.ptr_ty() == Ty::I64 {
             // With a 32-bit address size the count is `ecx`, and the upper half of RCX is cleared
             // even when no iteration runs. `rep movs` and `rep stos` then also clear the upper
             // halves of their pointers; the other three leave them alone. (Measured on the
@@ -83,21 +86,21 @@ impl Lifter<'_, '_> {
                 _ => &[],
             };
             for &reg in [RCX].iter().chain(pointers) {
-                let value = self.string_reg(reg, true);
-                self.set_string_reg(reg, true, value);
+                let value = self.string_reg(reg, addr_ty);
+                self.set_string_reg(reg, addr_ty, value);
             }
         }
         self.b.jump(head);
         self.start_block(head);
-        let count = self.string_reg(RCX, form.narrow);
+        let count = self.string_reg(RCX, addr_ty);
         let done = self.is_zero(count);
         self.b.branch(done, exit, body);
         self.start_block(body);
         let equal = self.string_step(form);
-        let count = self.string_reg(RCX, form.narrow);
-        let one = self.c(self.b.ty(count), 1);
+        let count = self.string_reg(RCX, addr_ty);
+        let one = self.c(addr_ty, 1);
         let count = self.b.sub(count, one);
-        self.set_string_reg(RCX, form.narrow, count);
+        self.set_string_reg(RCX, addr_ty, count);
         match equal {
             // `repe` stops on the first difference, `repne` on the first match.
             Some(equal) => {
@@ -112,64 +115,78 @@ impl Lifter<'_, '_> {
         Ok(())
     }
 
-    /// `rsi`, `rdi` or `rcx`, or its low half under a 32-bit address size.
-    fn string_reg(&mut self, reg: fd_ir::RegId, narrow: bool) -> Inst {
+    fn string_reg(&mut self, reg: fd_ir::RegId, addr_ty: Ty) -> Inst {
         let value = self.get(reg);
-        if narrow { self.b.trunc(Ty::I32, value) } else { value }
+        self.zx(addr_ty, value)
     }
 
-    fn set_string_reg(&mut self, reg: fd_ir::RegId, narrow: bool, value: Inst) {
-        let value = if narrow { self.b.zext(Ty::I64, value) } else { value };
+    fn set_string_reg(&mut self, reg: fd_ir::RegId, addr_ty: Ty, value: Inst) {
+        let value = if addr_ty == Ty::I16 {
+            let old = self.get(reg);
+            self.b.insert(old, value, 0)
+        } else {
+            self.zx(self.ptr_ty(), value)
+        };
         self.set(reg, value);
     }
 
-    /// The address held by a string pointer register.
-    fn string_addr(&mut self, reg: fd_ir::RegId, narrow: bool) -> Inst {
-        let value = self.string_reg(reg, narrow);
-        if narrow { self.b.zext(Ty::I64, value) } else { value }
+    /// Effective address of the source or destination. The destination uses flat ES.
+    fn string_addr(&mut self, reg: fd_ir::RegId, form: Form) -> Inst {
+        let value = self.string_reg(reg, form.addr_ty);
+        let addr = self.zx(self.ptr_ty(), value);
+        if reg == RSI {
+            let base = match form.source_segment {
+                Register::FS => regs::FS_BASE,
+                Register::GS => regs::GS_BASE,
+                _ => return addr,
+            };
+            let base = self.get(base);
+            self.b.add(addr, base)
+        } else {
+            addr
+        }
     }
 
     /// Advances a pointer register by one element in the direction DF gives.
     fn string_advance(&mut self, reg: fd_ir::RegId, form: Form, step: Inst) {
-        let value = self.string_reg(reg, form.narrow);
+        let value = self.string_reg(reg, form.addr_ty);
         let value = self.b.add(value, step);
-        self.set_string_reg(reg, form.narrow, value);
+        self.set_string_reg(reg, form.addr_ty, value);
     }
 
     /// One iteration. Returns the equality of the two compared elements for `scas` and `cmps`.
     fn string_step(&mut self, form: Form) -> Option<Inst> {
-        let Form { kind, ty, narrow } = form;
-        let pointer_ty = if narrow { Ty::I32 } else { Ty::I64 };
+        let Form { kind, ty, addr_ty, .. } = form;
         let size = u64::from(ty.bits() / 8);
         let backward = self.get(regs::DF);
-        let (down, up) = (self.c(pointer_ty, size.wrapping_neg()), self.c(pointer_ty, size));
+        let (down, up) = (self.c(addr_ty, size.wrapping_neg()), self.c(addr_ty, size));
         let step = self.b.select(backward, down, up);
         let accumulator = regs::GprLoc { root: regs::RAX, lo: 0, bits: ty.bits() as u8 };
         let mut compared = None;
         match kind {
             Kind::Movs => {
-                let (from, to) = (self.string_addr(RSI, narrow), self.string_addr(RDI, narrow));
+                let (from, to) = (self.string_addr(RSI, form), self.string_addr(RDI, form));
                 let v = self.b.load(ty, from);
                 self.b.store(to, v);
             }
             Kind::Stos => {
-                let to = self.string_addr(RDI, narrow);
+                let to = self.string_addr(RDI, form);
                 let v = self.read_loc(accumulator);
                 self.b.store(to, v);
             }
             Kind::Lods => {
-                let from = self.string_addr(RSI, narrow);
+                let from = self.string_addr(RSI, form);
                 let v = self.b.load(ty, from);
                 self.write_loc(accumulator, v);
             }
             Kind::Scas => {
-                let at = self.string_addr(RDI, narrow);
+                let at = self.string_addr(RDI, form);
                 let a = self.read_loc(accumulator);
                 let b = self.b.load(ty, at);
                 compared = Some((a, b));
             }
             Kind::Cmps => {
-                let (first, second) = (self.string_addr(RSI, narrow), self.string_addr(RDI, narrow));
+                let (first, second) = (self.string_addr(RSI, form), self.string_addr(RDI, form));
                 let a = self.b.load(ty, first);
                 let b = self.b.load(ty, second);
                 compared = Some((a, b));

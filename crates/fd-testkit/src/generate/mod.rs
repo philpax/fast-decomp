@@ -17,7 +17,9 @@
 
 use std::fmt;
 
-use iced_x86::{Code, Encoder, FlowControl, Instruction, Mnemonic, OpKind, Register};
+use iced_x86::{
+    Code, Decoder, DecoderOptions, Encoder, FlowControl, Instruction, Mnemonic, OpKind, Register,
+};
 
 use crate::layout::Layout;
 use crate::mem::Memory;
@@ -27,12 +29,14 @@ use crate::x86;
 
 mod build;
 mod codes;
+mod ia32;
 mod solve;
 pub mod values;
 
 pub use codes::{
     Exclusion, Refusal, classify, codes_of, excluded_codes, host_codes, host_codes_by_mnemonic, refusal,
 };
+pub use ia32::host_codes_ia32;
 pub use solve::Constraint;
 
 /// How many random instructions are drawn before a code is declared ungeneratable. Draws fail
@@ -76,7 +80,7 @@ impl fmt::Display for Instance {
 /// Why no instance was produced.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum GenError {
-    /// The code is outside what the generator handles; see [`classify`].
+    /// The code is outside what the generator handles; see [`classify`] or [`host_codes_ia32`].
     Excluded(Exclusion),
     /// Every draw was rejected; `reason` is the last rejection.
     NoEncoding { code: Code, reason: String },
@@ -105,6 +109,7 @@ pub struct Scenario {
 pub struct Generator {
     layout: Layout,
     seed: u64,
+    ia32: bool,
     vary_mxcsr: bool,
 }
 
@@ -113,16 +118,29 @@ impl Generator {
     /// If the layout's regions are not all below 2 GiB (see [`Layout`]).
     pub fn new(layout: Layout, seed: u64) -> Self {
         const LIMIT: u64 = 0x7FFF_0000;
-        let ends =
-            [layout.code + layout.code_len, layout.data + layout.data_len, layout.stack + layout.stack_len];
+        let ends = [
+            layout.code.saturating_add(layout.code_len),
+            layout.data.saturating_add(layout.data_len),
+            layout.stack.saturating_add(layout.stack_len),
+        ];
         assert!(ends.iter().all(|&end| end <= LIMIT), "the generator needs every region below {LIMIT:#x}");
         assert!(layout.data_len >= 0x4000, "the generator needs a data region of at least 16 KiB");
-        Self { layout, seed, vary_mxcsr: false }
+        Self { layout, seed, ia32: false, vary_mxcsr: false }
     }
 
-    /// Also randomise MXCSR's rounding mode, DAZ, FTZ and sticky flags in scenarios (exceptions
-    /// stay masked). Off by default: the decompiler assumes the default floating-point
-    /// environment (premise P2).
+    /// Generates the bounded IA-32 scalar subset listed in [`host_codes_ia32`]. Encodes and
+    /// decodes in 32-bit mode; scenarios use flat segments, eight zero-extended 32-bit GPRs,
+    /// and default floating-point and vector state.
+    ///
+    /// # Panics
+    /// On the same layout restrictions as [`Self::new`].
+    pub fn new_ia32(layout: Layout, seed: u64) -> Self {
+        Self { ia32: true, ..Self::new(layout, seed) }
+    }
+
+    /// Also randomise MXCSR's rounding mode, DAZ, FTZ and sticky flags in 64-bit scenarios
+    /// (exceptions stay masked). Off by default: the decompiler assumes the default
+    /// floating-point environment (premise P2).
     #[must_use]
     pub fn vary_mxcsr(mut self, vary: bool) -> Self {
         self.vary_mxcsr = vary;
@@ -135,9 +153,13 @@ impl Generator {
 
     /// The number of structurally different forms of `code` (register or memory operand, each
     /// addressing form, each `rep` prefix): instance indices `0..form_count` visit them all, and
-    /// larger indices cycle through them with new random operands.
+    /// larger indices cycle through them with new random operands. Returns zero for a code
+    /// outside the IA-32 subset when using [`Self::new_ia32`].
     pub fn form_count(&self, code: Code) -> u32 {
-        build::form_count(code)
+        if self.ia32 && !host_codes_ia32().contains(&code) {
+            return 0;
+        }
+        build::form_count(code, self.ia32)
     }
 
     fn rng(&self, code: Code, index: u32, variant: u64) -> Rng {
@@ -150,25 +172,32 @@ impl Generator {
     /// The `index`-th instance of `code`: a pure function of the seed, the layout, `code` and
     /// `index`.
     pub fn instance(&self, code: Code, index: u32) -> Result<Instance, GenError> {
-        classify(code).map_err(GenError::Excluded)?;
+        if self.ia32 {
+            if !host_codes_ia32().contains(&code) {
+                return Err(GenError::Excluded(Exclusion::Unsupported("outside the IA-32 scalar subset")));
+            }
+        } else {
+            classify(code).map_err(GenError::Excluded)?;
+        }
+        let bitness = if self.ia32 { 32 } else { 64 };
         let mut rng = self.rng(code, index, u64::from(u32::MAX));
         let rip = self.layout.rip();
         let mut reason = String::new();
         for _ in 0..MAX_DRAWS {
-            let plan = build::Plan::new(code, index, &mut rng);
+            let plan = build::Plan::new(code, index, self.ia32, &mut rng);
             let built = match build::build(code, &plan, &self.layout, &mut rng) {
                 Ok(ins) => ins,
                 Err(build::Unsupported(what)) => {
                     return Err(GenError::Excluded(Exclusion::Unsupported(what)));
                 }
             };
-            let mut encoder = Encoder::new(64);
+            let mut encoder = Encoder::new(bitness);
             if let Err(e) = encoder.encode(&built, rip) {
                 reason = e.to_string();
                 continue;
             }
             let bytes = encoder.take_buffer();
-            let instruction = x86::decode(&bytes, rip);
+            let instruction = Decoder::with_ip(bitness, &bytes, rip, DecoderOptions::NONE).decode();
             if instruction.code() != code || instruction.len() != bytes.len() {
                 reason = format!("{} decodes as {:?}", x86::hex(&bytes), instruction.code());
                 continue;
@@ -202,23 +231,27 @@ impl Generator {
     /// The `variant`-th random initial state and memory for `instance`: a pure function of the
     /// seed, the instance's code and index, and `variant`.
     ///
-    /// The state is [`values::random_state`] with RIP at the instruction, RSP in the stack
-    /// region (unless constrained) and the instance's constraints applied. The data and stack
-    /// regions hold random bytes; half the time the memory operand holds values chosen for its
-    /// type. A few instruction families get help reaching their interesting paths: see
-    /// `docs/internals/TESTKIT.md`.
+    /// The state has RIP at the instruction, RSP in the stack region (unless constrained) and
+    /// the instance's constraints applied. The data and stack regions hold random bytes; half
+    /// the time the memory operand holds values chosen for its type. IA-32 division scenarios
+    /// include zero divisors and attempt successful quotients and overflow without breaking
+    /// address-register constraints. For 64-bit scenario biases see `docs/internals/TESTKIT.md`.
     pub fn scenario(&self, instance: &Instance, variant: u32) -> Scenario {
         let layout = &self.layout;
         let ins = &instance.instruction;
         let mut rng = self.rng(instance.code, instance.index, u64::from(variant));
-        let mut state = values::random_state(&mut rng, self.vary_mxcsr);
+        let mut state = if self.ia32 {
+            values::random_state_ia32(&mut rng)
+        } else {
+            values::random_state(&mut rng, self.vary_mxcsr)
+        };
         state.rip = layout.rip();
         // Mostly 16-byte aligned or 8 off (as after a call); sometimes arbitrary.
         state.gpr[gpr::RSP] = match rng.below(8) {
             0 => layout.rsp() + rng.below(16),
             n => layout.rsp() - 8 * (n & 1),
         };
-        if rng.bool() {
+        if !self.ia32 && rng.bool() {
             state.fs_base = rng.below(1 << 46);
             state.gs_base = rng.below(1 << 46);
         }
@@ -240,11 +273,15 @@ impl Generator {
                 }
             }
         }
-        bias(ins, instance, &mut state, &mut mem, &mut rng);
-        // The bias may have touched a constrained register (the dividend of `div [rax]`):
-        // constraints win.
-        for c in &instance.constraints {
-            c.apply(&mut state);
+        if self.ia32 {
+            ia32::bias_division(instance, variant, &mut state, &mut mem);
+        } else {
+            bias(ins, instance, &mut state, &mut mem, &mut rng);
+            // The bias may have touched a constrained register (the dividend of `div [rax]`):
+            // constraints win.
+            for c in &instance.constraints {
+                c.apply(&mut state);
+            }
         }
         Scenario { state, mem }
     }

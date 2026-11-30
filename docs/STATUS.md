@@ -165,6 +165,26 @@ region-tree check; and the statement tree the C text is printed from, run agains
 do not prove their absence. The lifter-against-CPU check and the compiled-printer check are part
 of the test suite (`cargo test -p fd-x86`, `cargo test -p fd-emit`), not of `selfcheck`.
 
+### IA-32 `bin/` corpus
+
+The release CLI checked every discovered function of SQLite, Lua, and minigzip in both ELF32
+and PE32. `scripts/selfcheck_all.sh --tiers bin --arch x86 --seeds 32 --jobs 4` checked 8,239
+functions and 827,999 machine instructions. All passed, with 10 likely decisions withdrawn,
+zero verification failures, zero internal errors, and zero size cut-offs. Stripped copies of
+all three ELF32 binaries passed the same check on 2,630 functions. Whole exports of all six
+binaries were byte-identical at 2 and 6 jobs.
+
+The bounded IA-32 CPU comparison covered 79 generated instruction codes and 4,128 executions,
+including 248 faults, plus focused address, stack, and control-flow cases. Source comparisons
+found return and call-interface defects despite green selfchecks. The fixes, verified examples,
+and remaining callback limitations are recorded in the [IA-32 source review](IA32-VALIDATION.md).
+
+The next parity pass kept all 8,239 original functions green at 32 seeds and checked 2,550 more
+on three Clang i386 ELF images and a Microsoft-ABI Clang PE32 fixture. All passed. The original
+Clang Lua failure exposed a false equivalence mismatch on read-only memory and now has a
+regression. Native-checked `FNSTCW m16` and `FNSTSW AX` cover 215 previously opaque sites in
+those original six binaries. Other x87 semantics and PE32 callback restore recovery remain open.
+
 ## Known problems
 
 - **Compiling the output** (`gcc -fsyntax-only -std=gnu17 -fwrapv`, each function alone after the

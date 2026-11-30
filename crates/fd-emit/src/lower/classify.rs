@@ -10,7 +10,7 @@ use super::{CALL, Class, FORCE_VAR, Lower, MAX_EXPR_DEPTH, NEEDED, NO_CAND, NO_S
 fn is_barrier(lower: &Lower<'_, '_>, inst: Inst) -> bool {
     let data = lower.func.inst(inst);
     match data.op {
-        Op::Store | Op::Call | Op::Unknown | Op::TrapIf => true,
+        Op::Store | Op::StoreCheckedIf | Op::Call | Op::Unknown | Op::TrapIf => true,
         Op::Intrinsic => !lower.func.isa().intrinsics.get(data.aux() as usize).is_some_and(|d| d.pure),
         _ => false,
     }
@@ -111,9 +111,8 @@ impl Lower<'_, '_> {
                 if matches!(data.op, Op::Call | Op::TailCall)
                     && let Some(fact) = self.facts.call(inst)
                 {
-                    let snapshot = func.args(inst).get(1..).unwrap_or(&[]);
                     for &arg in fact.args {
-                        if !snapshot.contains(&arg) {
+                        if !self.is_positional_snapshot_arg(inst, arg) {
                             self.t.need[arg] = u32::MAX;
                         }
                     }
@@ -229,12 +228,23 @@ impl Lower<'_, '_> {
             return;
         }
         let Some(fact) = self.facts.call(inst) else { return };
-        let snapshot = func.args(inst).get(1..).unwrap_or(&[]);
         for &arg in fact.args {
-            if !snapshot.contains(&arg) {
+            if !self.is_positional_snapshot_arg(inst, arg) {
                 f(arg);
             }
         }
+    }
+
+    /// An annotated register input does not fill a positional argument, even when both
+    /// get the same SSA value. Count both uses so an inlined effect is evaluated only once.
+    fn is_positional_snapshot_arg(&self, call: Inst, arg: Inst) -> bool {
+        let snapshot = self.func.args(call).get(1..).unwrap_or(&[]);
+        let annotated = self.facts.register_inputs(call).union(self.facts.custom_gprs(call));
+        if annotated.is_empty() {
+            return snapshot.contains(&arg);
+        }
+        let regs = self.func.site_reads(self.func.inst(call).site());
+        snapshot.iter().zip(regs).any(|(&value, &reg)| value == arg && !annotated.contains(reg))
     }
 
     /// Whether `inst` is emitted whatever uses its value: it has an effect, can trap, or ends
@@ -318,9 +328,8 @@ impl Lower<'_, '_> {
             match func.op(inst) {
                 Op::Call | Op::TailCall if !self.facts.calls.is_empty() => {
                     let Some(fact) = self.facts.call(inst) else { continue };
-                    let snapshot = func.args(inst).get(1..).unwrap_or(&[]);
                     for &arg in fact.args {
-                        if !snapshot.contains(&arg) {
+                        if !self.is_positional_snapshot_arg(inst, arg) {
                             self.read(arg, inst, unreachable, u32::MAX);
                         }
                     }
@@ -438,6 +447,11 @@ impl Lower<'_, '_> {
                 other_sens = true;
             }
         });
+        // This memory read is introduced by the call fact, not an IR load operand. Do not
+        // nest another call alongside it where C leaves the evaluation order unspecified.
+        if calls > 0 && self.call_sp_operand(inst).is_some() {
+            other_sens = true;
+        }
         (depth, sens, flags, calls, other_sens)
     }
 
@@ -456,6 +470,11 @@ impl Lower<'_, '_> {
         // A load or a trapping operation is only moved within its block, and not across
         // anything that changes memory or is an event.
         if sens != NO_SENS && (!same_block || t.epoch[user] != sens) {
+            return false;
+        }
+        // C does not order arguments to the checked-store primitive. Keep sensitive
+        // computations at their own statements rather than inlining them as arguments.
+        if sens != NO_SENS && self.func.op(user) == Op::StoreCheckedIf {
             return false;
         }
         if flags & ONCE != 0 {

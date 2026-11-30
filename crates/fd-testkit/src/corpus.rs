@@ -34,6 +34,8 @@ macro_rules! skip_without_corpus {
 pub enum Target {
     ElfX64,
     PeX64,
+    ElfX86,
+    PeX86,
     MachoArm64,
 }
 
@@ -79,17 +81,16 @@ fn u32_be(bytes: &[u8], at: usize) -> Option<u32> {
     Some(u32::from_be_bytes(bytes.get(at..at + 4)?.try_into().ok()?))
 }
 
-/// Recognises the three supported targets from the first bytes of a file (4 KiB are enough for
+/// Recognises the supported targets from the first bytes of a file (4 KiB are enough for
 /// every corpus binary; a PE header beyond that is not recognised). Anything else is `None`.
 pub fn detect_target(header: &[u8]) -> Option<Target> {
-    const EM_X86_64: u16 = 62;
-    const IMAGE_FILE_MACHINE_AMD64: u16 = 0x8664;
     const CPU_TYPE_ARM64: u32 = 0x0100_000C;
     match header.get(..4)? {
-        // 64-bit little-endian ELF.
-        b"\x7FELF" => {
-            (header.get(4..6)? == [2, 1] && u16_le(header, 18)? == EM_X86_64).then_some(Target::ElfX64)
-        }
+        b"\x7FELF" => match (header.get(4..6)?, u16_le(header, 18)?) {
+            ([1, 1], 3) => Some(Target::ElfX86),
+            ([2, 1], 62) => Some(Target::ElfX64),
+            _ => None,
+        },
         // 64-bit Mach-O, little-endian.
         [0xCF, 0xFA, 0xED, 0xFE] => (u32_le(header, 4)? == CPU_TYPE_ARM64).then_some(Target::MachoArm64),
         // Fat Mach-O (big-endian header): any arm64 slice counts. Java class files share the
@@ -101,8 +102,15 @@ pub fn detect_target(header: &[u8]) -> Option<Target> {
         }
         [b'M', b'Z', ..] => {
             let pe = u32_le(header, 0x3C)? as usize;
-            (header.get(pe..pe + 4)? == b"PE\0\0" && u16_le(header, pe + 4)? == IMAGE_FILE_MACHINE_AMD64)
-                .then_some(Target::PeX64)
+            let pe = header.get(pe..)?;
+            if pe.get(..4)? != b"PE\0\0" || u16_le(pe, 20)? < 2 {
+                return None;
+            }
+            match (u16_le(pe, 4)?, u16_le(pe, 24)?) {
+                (0x014c, 0x10b) => Some(Target::PeX86),
+                (0x8664, 0x20b) => Some(Target::PeX64),
+                _ => None,
+            }
         }
         _ => None,
     }
@@ -145,7 +153,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn recognises_the_three_targets() {
+    fn recognises_the_corpus_targets() {
         let mut elf = vec![0u8; 64];
         elf[..6].copy_from_slice(b"\x7FELF\x02\x01");
         elf[18] = 62;
@@ -153,17 +161,22 @@ mod tests {
         elf[18] = 183; // aarch64
         assert_eq!(detect_target(&elf), None);
         elf[18] = 62;
-        elf[4] = 1; // 32-bit
+        elf[4] = 1; // ELF32 paired with AMD64 is outside the corpus targets.
         assert_eq!(detect_target(&elf), None);
+        elf[18] = 3;
+        assert_eq!(detect_target(&elf), Some(Target::ElfX86));
 
         let mut pe = vec![0u8; 0x100];
         pe[..2].copy_from_slice(b"MZ");
         pe[0x3C] = 0x80;
         pe[0x80..0x86].copy_from_slice(b"PE\0\0\x64\x86");
+        pe[0x94] = 2; // The declared optional header contains its magic.
+        pe[0x98..0x9a].copy_from_slice(&0x20bu16.to_le_bytes());
         assert_eq!(detect_target(&pe), Some(Target::PeX64));
-        pe[0x84] = 0x4C; // i386
-        pe[0x85] = 0x01;
+        pe[0x84..0x86].copy_from_slice(&0x014cu16.to_le_bytes());
         assert_eq!(detect_target(&pe), None);
+        pe[0x98..0x9a].copy_from_slice(&0x10bu16.to_le_bytes());
+        assert_eq!(detect_target(&pe), Some(Target::PeX86));
 
         let macho = [0xCF, 0xFA, 0xED, 0xFE, 0x0C, 0x00, 0x00, 0x01];
         assert_eq!(detect_target(&macho), Some(Target::MachoArm64));

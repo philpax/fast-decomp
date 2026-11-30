@@ -176,6 +176,7 @@ pub struct LowerScratch {
     pub(crate) case_groups: Vec<(u64, u32, u32)>,
     pub(crate) value_stack: Vec<u64>,
     pub(crate) frame_uses: Vec<FrameUse>,
+    pub(crate) addressed_locals: Vec<i64>,
     /// The incoming stack parameters, by offset: each is one C variable (`uint8_t a8`), never
     /// part of another object (`ParamSlot`).
     pub(crate) param_slots: Vec<ParamSlot>,
@@ -364,6 +365,8 @@ impl Lower<'_, '_> {
     /// explicit outputs.
     pub(crate) fn primary_reg(&self, call: Inst) -> Option<fd_ir::RegId> {
         match self.facts.call(call) {
+            // A pair is projected by a statement, never an inlined scalar call.
+            Some(fact) if ia32_pair(self.abi, fact.results).is_some() => None,
             Some(fact) => fact.results.first().copied(),
             None => self.abi.int_results.first().copied(),
         }
@@ -372,14 +375,14 @@ impl Lower<'_, '_> {
     /// Fills `param_slots`: one scalar per stack parameter fact, as wide as the fact's type and
     /// every load or store of the function inside the parameter's stack word (a byte read of an
     /// `int` slot, the half of a 16-byte copy that falls in it), rounded up to a C integer
-    /// width. The text declares the parameter with that width and reads parts of it as parts of
+    /// width. An explicitly typed parameter may span more than one argument word. The text declares the parameter with that width and reads parts of it as parts of
     /// its value, so a parameter is never an array (whose name C would read as its address).
     fn param_slots(&mut self) {
         let func = self.func;
         let t = &mut *self.t;
         t.param_slots.clear();
         let Some(params) = self.facts.params else { return };
-        let word = i64::from(func.isa().ptr_bits / 8).max(1);
+        let word = self.abi.stack_slot_bytes;
         for (index, param) in params.iter().enumerate() {
             let crate::ParamLoc::Stack(offset) = param.loc else { continue };
             let declared = match param.ty {
@@ -387,26 +390,23 @@ impl Lower<'_, '_> {
                     u32::from(bits).div_ceil(8)
                 }
                 Some(crate::TypeHint::Bool) => 1,
-                _ => word as u32,
+                _ => word,
             };
-            t.param_slots.push(ParamSlot {
-                offset,
-                size: declared.clamp(1, word as u32),
-                param: index as u32,
-            });
+            t.param_slots.push(ParamSlot { offset, size: declared.clamp(1, 8), param: index as u32 });
         }
         if t.param_slots.is_empty() {
             return;
         }
         t.param_slots.sort_unstable_by_key(|slot| slot.offset);
         // Two facts at one offset, or overlapping words: only the first names the location.
-        t.param_slots.dedup_by(|b, a| b.offset < a.offset + word);
+        let storage = |slot: &ParamSlot| i64::from(word.max(slot.size));
+        t.param_slots.dedup_by(|b, a| b.offset < a.offset + storage(a));
         t.param_accesses.clear();
         for block in func.blocks() {
             for inst in func.block_insts(block) {
                 let (addr, ty, store) = match func.op(inst) {
                     Op::Load => (func.args(inst)[0], func.ty(inst), false),
-                    Op::Store => (func.args(inst)[0], func.ty(func.args(inst)[1]), true),
+                    Op::Store | Op::StoreCheckedIf => (func.args(inst)[0], func.ty(func.args(inst)[1]), true),
                     _ => continue,
                 };
                 let (Some(start), Some(bytes)) = (frame_offset(func, self.abi, addr, 3), ty.bytes()) else {
@@ -415,8 +415,9 @@ impl Lower<'_, '_> {
                 let end = start.saturating_add(i64::from(bytes));
                 let mut touches = false;
                 for slot in t.param_slots.iter_mut() {
-                    if start < slot.offset + word && end > slot.offset {
-                        let extent = (end.min(slot.offset + word) - slot.offset) as u32;
+                    let slot_end = slot.offset + storage(slot);
+                    if start < slot_end && end > slot.offset {
+                        let extent = (end.min(slot_end) - slot.offset) as u32;
                         slot.size = slot.size.max(extent);
                         touches = true;
                     }
@@ -427,7 +428,7 @@ impl Lower<'_, '_> {
             }
         }
         for slot in t.param_slots.iter_mut() {
-            slot.size = slot.size.next_power_of_two().min(word as u32);
+            slot.size = slot.size.next_power_of_two();
         }
         // An access the parameters cannot express (a store that spans two of them, a load that
         // reaches past them) leaves the parameters it touches as plain frame locations in the
@@ -440,7 +441,7 @@ impl Lower<'_, '_> {
         loop {
             let count = slots.len();
             for &(start, end, store) in &t.param_accesses {
-                let touched = |slot: &ParamSlot| start < slot.offset + word && end > slot.offset;
+                let touched = |slot: &ParamSlot| start < slot.offset + storage(slot) && end > slot.offset;
                 if !slots.iter().any(touched) {
                     continue;
                 }
@@ -518,9 +519,27 @@ impl Lower<'_, '_> {
         }
     }
 
+    /// The snapshot operand used as the address base for call-relative stack arguments.
+    fn call_sp_operand(&self, inst: Inst) -> Option<usize> {
+        if self.func.isa().ptr_bits != 32 || self.func.op(inst) != Op::Call {
+            return None;
+        }
+        let fact = self.facts.call(inst)?;
+        if !fact
+            .unset
+            .iter()
+            .any(|arg| !arg.noarg && matches!(arg.stack_load, Some(crate::StackArgLoad::CallSpWord { .. })))
+        {
+            return None;
+        }
+        let regs = self.func.site_reads(self.func.inst(inst).site());
+        let head = self.func.args(inst).len().checked_sub(regs.len())?;
+        regs.iter().position(|&reg| reg == self.abi.sp).map(|pos| head + pos)
+    }
+
     /// The value the text reads for operand `index` of `inst`: `None` when the text leaves the
     /// entry out ([`entry_shown`]) or passes a constant for it ([`low_arg`]), the low part's
-    /// value when it passes one.
+    /// value when it passes one. A call-time stack load also reads the hidden ESP operand.
     #[inline]
     pub(crate) fn operand_read(&self, inst: Inst, index: usize) -> Option<Inst> {
         let arg = *self.func.args(inst).get(index)?;
@@ -528,7 +547,7 @@ impl Lower<'_, '_> {
             return Some(arg);
         }
         if !self.shown(inst, index) {
-            return None;
+            return (self.call_sp_operand(inst) == Some(index)).then_some(arg);
         }
         match self.low_arg(inst, index) {
             Some(low) => low.value,
@@ -543,6 +562,12 @@ impl Lower<'_, '_> {
     }
 }
 
+/// IA-32 pair facts name both integer registers in low-to-high order.
+pub(crate) fn ia32_pair(abi: &AbiDesc, regs: &[fd_ir::RegId]) -> Option<[fd_ir::RegId; 2]> {
+    let &[low, high] = regs else { return None };
+    (abi.stack_slot_bytes == 4 && abi.int_results.starts_with(regs)).then_some([low, high])
+}
+
 /// `value` as an offset from the stack pointer at entry ([`Lower::frame_offset`]).
 pub(crate) fn frame_offset_of(func: &Function, abi: &AbiDesc, value: Inst) -> Option<i64> {
     frame_offset(func, abi, value, 3)
@@ -552,16 +577,19 @@ fn frame_offset(func: &Function, abi: &AbiDesc, value: Inst, fuel: u32) -> Optio
     let data = func.inst(value);
     match data.op {
         Op::EntryReg => (data.reg() == abi.sp).then_some(0),
-        Op::Add | Op::Sub if fuel > 0 && data.lane().is_scalar() => {
+        Op::Add | Op::Sub if fuel > 0 && data.lane().is_scalar() && data.ty == func.isa().ptr_ty() => {
             let args = func.args(value);
             let (a, b) = (args[0], args[1]);
-            if let Some(k) = func.const_u64(b) {
+            let bits = data.ty.bits();
+            let signed = |k| crate::print::signed_at_width(k, bits);
+            if let Some(k) = func.const_u64(b).map(signed) {
                 let base = frame_offset(func, abi, a, fuel - 1)?;
-                let k = k as i64;
-                Some(if data.op == Op::Add { base.wrapping_add(k) } else { base.wrapping_sub(k) })
+                let offset = if data.op == Op::Add { base.wrapping_add(k) } else { base.wrapping_sub(k) };
+                Some(signed(offset as u64))
             } else if data.op == Op::Add {
-                let k = func.const_u64(a)?;
-                Some(frame_offset(func, abi, b, fuel - 1)?.wrapping_add(k as i64))
+                let k = signed(func.const_u64(a)?);
+                let base = frame_offset(func, abi, b, fuel - 1)?;
+                Some(signed(base.wrapping_add(k) as u64))
             } else {
                 None
             }
@@ -602,7 +630,9 @@ pub(crate) fn entry_shown(
     match op {
         Op::Call | Op::TailCall => {
             if let Some(fact) = facts.call(inst) {
-                return fact.args.contains(&value);
+                return facts.register_inputs(inst).contains(reg)
+                    || facts.custom_gprs(inst).contains(reg)
+                    || fact.args.contains(&value);
             }
         }
         Op::Return => {
@@ -621,7 +651,9 @@ pub(crate) fn entry_shown(
     }
     if reg == abi.sp {
         return match (frame_offset(func, abi, value, 3), op) {
-            (Some(offset), Op::Return) => offset != i64::from(abi.return_address_bytes),
+            (Some(offset), Op::Return) => {
+                offset != i64::from(abi.return_address_bytes) + i64::from(func.site(site).return_pop)
+            }
             (Some(offset), Op::TailCall) => offset != 0,
             (Some(_), _) => false,
             (None, _) => true,

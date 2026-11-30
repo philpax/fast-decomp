@@ -173,6 +173,13 @@ fn title(out: &mut String, session: &Session, id: FuncId, state: State) {
         state.name()
     );
     role(out, session, id);
+    for row in session.image().pe32_cxx_catches(function.entry().0) {
+        let _ = writeln!(
+            out,
+            " * PE32 C++ EH metadata: catch-all target {:#x} (try states {}..={}, catch high {})",
+            row.target, row.try_low, row.try_high, row.catch_high
+        );
+    }
     let mut flags = flag_names(session, id).peekable();
     if flags.peek().is_some() {
         out.push_str(" * flags:");
@@ -218,7 +225,7 @@ pub(crate) fn write_library_prototype(
     let Some(decl) = library.lookup_c_name(name.name) else { return };
     out.push_str(" * library prototype (fd-libdata, likely): ");
     comment(out, library.declaration(decl));
-    match session.imports.recognised_agrees(id, summary, session.abi()) {
+    match session.imports.recognised_agrees(id, summary, session.abi(), session.isa()) {
         Ok(()) => out.push_str("; its C types go to the calls\n"),
         Err(why) => {
             out.push_str("; not used: ");
@@ -397,6 +404,26 @@ pub(crate) fn write_header(
                 out.push_str(" noreturn");
             }
             out.push('\n');
+            if !call.noreturn
+                && let Some(continuation) = call.target.and_then(|target| {
+                    session.imports.pe32_stack_probe_continuation(
+                        session.image(),
+                        session.program(),
+                        call.va,
+                        target,
+                    )
+                })
+            {
+                let _ = writeln!(
+                    out,
+                    " *     VC8 stack probe, normal return: ESP = subsat_u32(S - 4, N) + 4; EAX = {continuation} (continuation)"
+                );
+                out.push_str(" *     S = pre-call ESP, N = pre-call EAX; arithmetic is u32.\n");
+                out.push_str(" *     ESP = S - N if (S - 4) >= N unsigned, otherwise 4.\n");
+                out.push_str(
+                    " *     Ordered page reads and return-slot accesses can fault inside the call.\n",
+                );
+            }
         }
     }
     let mut tail_header = false;
@@ -552,6 +579,7 @@ pub fn disassemble(session: &Session, id: FuncId, out: &mut String) -> Result<()
         .map_err(|e| format!("discovery produced an invalid graph: {e}"))?;
     let names = session.names();
     let image = session.image();
+    let bitness = image.arch().x86_bitness().ok_or("not an x86 image")?;
     let mut formatter = IntelFormatter::new();
     formatter.options_mut().set_first_operand_char_index(8);
     let mut instruction = Instruction::default();
@@ -567,7 +595,7 @@ pub fn disassemble(session: &Session, id: FuncId, out: &mut String) -> Result<()
                 &[]
             }
         };
-        let mut decoder = Decoder::with_ip(64, bytes, block.start.0, DecoderOptions::NONE);
+        let mut decoder = Decoder::with_ip(bitness, bytes, block.start.0, DecoderOptions::NONE);
         while decoder.can_decode() {
             decoder.decode_out(&mut instruction);
             line.clear();
@@ -735,7 +763,7 @@ pub(crate) fn write_interface(
     func: &fd_ir::Function,
     facts: &fd_analysis::Facts,
 ) {
-    use fd_analysis::interface::{Evidence, Loc, ResultKind, ValueClass};
+    use fd_analysis::interface::{CalleeKind, Evidence, Loc, ResultKind, ValueClass};
     let isa = func.isa();
     let reg_name = |reg: fd_ir::RegId| isa.reg(reg).map_or("?", |d| d.name);
     let ty = |class: ValueClass, bits: u16| match (class, bits) {
@@ -764,6 +792,10 @@ pub(crate) fn write_interface(
             out.push_str(ty(class, result.bits));
             out.push('@');
             out.push_str(reg_name(reg));
+            if let Some(high) = result.high {
+                out.push_str(", i32@");
+                out.push_str(reg_name(high));
+            }
         }
         _ => out.push('?'),
     }
@@ -808,7 +840,7 @@ pub(crate) fn write_interface(
         out.push_str(if i.params.is_empty() { "..." } else { ", ..." });
     }
     out.push_str(")  [parameters ");
-    params_status(out, i);
+    params_status(out, isa, i);
     out.push_str("; result ");
     out.push_str(if result.kind == ResultKind::Unknown { "undecided" } else { result.evidence.name() });
     out.push_str(if result.forwarded { ", forwarded from a callee" } else { "" });
@@ -822,6 +854,9 @@ pub(crate) fn write_interface(
     }
     out.push_str(if i.result.from_prototype { ", from the prototype of its name" } else { "" });
     out.push_str("]\n");
+    if i.result.returns_written_stack_pointer {
+        out.push_str(" *   storage flow: writes through the pointer in the first stack argument and returns that pointer in EAX\n");
+    }
     let set = |out: &mut String, label: &str, set: fd_ir::RegSet| {
         out.push_str(label);
         out.push_str(" {");
@@ -848,14 +883,26 @@ pub(crate) fn write_interface(
     if s.stack_bytes > 0 {
         let _ = write!(out, "; {} bytes of stack arguments", s.stack_bytes);
     }
+    if isa.ptr_ty() == fd_ir::Ty::I32
+        && let Some(bytes) = s.stack_cleanup.filter(|&bytes| bytes != 0)
+    {
+        let _ = write!(out, "; callee pops {bytes} stack bytes");
+    }
     out.push('\n');
+    if isa.ptr_bits == 32 {
+        for call in &i.calls {
+            if call.callee == CalleeKind::Proto && call.variadic_from.is_some() && call.open {
+                let _ = writeln!(out, " *   {}: variadic operands unknown", func.inst_va(call.call));
+            }
+        }
+    }
 }
 
 /// The status of a printed parameter list (INTERFACE.md section 3, "The status of the list"):
 /// `proven` (every parameter is read, and the summary reads no other argument register), `likely`
 /// (some parameter is a heuristic), and `at least these (...)` when the summary reads argument
 /// registers the list leaves out, with where they go.
-pub(crate) fn params_status(out: &mut String, i: &fd_analysis::interface::Interface) {
+fn params_status(out: &mut String, isa: &fd_ir::IsaDesc, i: &fd_analysis::interface::Interface) {
     use fd_analysis::interface::{
         EXTRA_CALL, EXTRA_INDIRECT_CALL, EXTRA_JUMP, EXTRA_OTHER, EXTRA_TAIL_CALL, Evidence,
     };
@@ -888,7 +935,7 @@ pub(crate) fn params_status(out: &mut String, i: &fd_analysis::interface::Interf
         if n > 0 {
             out.push_str(", ");
         }
-        out.push_str(fd_x86::ISA.reg_name(reg));
+        out.push_str(isa.reg_name(reg));
     }
     out.push(')');
 }

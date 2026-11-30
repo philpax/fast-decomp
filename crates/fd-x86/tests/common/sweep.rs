@@ -30,18 +30,19 @@ struct Decoded {
 }
 
 fn flow_of(ins: &Instruction) -> Flow {
-    let near = ins.op0_kind() == OpKind::NearBranch64;
+    let near = matches!(ins.op0_kind(), OpKind::NearBranch16 | OpKind::NearBranch32 | OpKind::NearBranch64);
     match ins.flow_control() {
         FlowControl::ConditionalBranch if near => Flow::Cond(ins.near_branch_target()),
-        _ if matches!(ins.code(), Code::Jmp_rel8_64 | Code::Jmp_rel32_64) => {
-            Flow::Jump(ins.near_branch_target())
+        _ if ins.is_jmp_short_or_near() => Flow::Jump(ins.near_branch_target()),
+        _ if ins.is_jmp_near_indirect() => Flow::IndirectJump,
+        _ if matches!(ins.code(), Code::Retnd | Code::Retnd_imm16 | Code::Retnq | Code::Retnq_imm16) => {
+            Flow::Return
         }
-        _ if ins.code() == Code::Jmp_rm64 => Flow::IndirectJump,
-        _ if matches!(ins.code(), Code::Retnq | Code::Retnq_imm16) => Flow::Return,
-        _ if ins.code() == Code::Call_rel32_64 && ins.near_branch_target() != ins.next_ip() => {
+        _ if matches!(ins.code(), Code::Call_rel16 | Code::Call_rm16) => Flow::Other,
+        _ if ins.is_call_near() && ins.near_branch_target() != ins.next_ip() => {
             Flow::Call(Some(ins.near_branch_target()))
         }
-        _ if ins.code() == Code::Call_rm64 => Flow::Call(None),
+        _ if ins.is_call_near_indirect() => Flow::Call(None),
         _ if matches!(
             ins.mnemonic(),
             Mnemonic::Ud0 | Mnemonic::Ud1 | Mnemonic::Ud2 | Mnemonic::Int3 | Mnemonic::Int1 | Mnemonic::Hlt
@@ -88,8 +89,18 @@ impl Sweep {
     /// Builds the graph of the code `bytes` at `start`. Returns the number of instructions the
     /// graph covers, or `None` when not even one decodes.
     pub fn build(&mut self, start: u64, bytes: &[u8], graph: &mut FuncGraph) -> Option<usize> {
+        self.build_in_mode(64, start, bytes, graph)
+    }
+
+    pub fn build_in_mode(
+        &mut self,
+        bitness: u32,
+        start: u64,
+        bytes: &[u8],
+        graph: &mut FuncGraph,
+    ) -> Option<usize> {
         self.insts.clear();
-        let mut decoder = Decoder::with_ip(64, bytes, start, DecoderOptions::NONE);
+        let mut decoder = Decoder::with_ip(bitness, bytes, start, DecoderOptions::NONE);
         let mut ins = Instruction::default();
         let mut invalid_at = None;
         while decoder.can_decode() {

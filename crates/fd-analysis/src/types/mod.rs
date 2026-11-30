@@ -132,7 +132,7 @@ pub struct TypeShape {
     pub result: Kind,
     pub result_signed: bool,
     pub result_likely: bool,
-    /// Integer slots whose pointee the function reads or writes 64-bit values in (at constant
+    /// Integer slots whose pointee the function reads or writes pointer-sized values in (at constant
     /// offsets, itself or through the callees it passes the pointer to): for the class flow,
     /// what a caller's frame slot, field or global passed there may receive or give.
     pub points: u8,
@@ -365,6 +365,9 @@ pub struct Types {
     pub calls: Vec<CallKinds>,
     /// The virtual calls, in instruction order of the blocks.
     pub vcalls: Vec<VirtualCall>,
+    /// PE32 dispatches with a physical receiver at pre-call ESP: (call, slot index).
+    /// These label the physical call operand only; they do not participate in class flow.
+    pub stack_vcalls: Vec<(Inst, u32)>,
     /// The register `this` arrives in (`TypeContext::this_class`).
     pub this_reg: Option<fd_ir::RegId>,
     /// The class of the result's structure, when it is a class layout.
@@ -426,7 +429,7 @@ pub enum FlowKind {
     /// A library function's result: memory of no class of the image yet (fresh memory gets
     /// its class from the constructor called on it), no evidence either way.
     Fresh,
-    /// A 64-bit load from the frame whose reaching store (in the function, on its one path to
+    /// A pointer-sized load from the frame whose reaching store (in the function, on its one path to
     /// the load) stored this local: it holds what the local holds.
     Copy(Inst),
     /// The primary result of a direct call of the function at this address.
@@ -437,14 +440,14 @@ pub enum FlowKind {
         offset: i32,
         slot: u32,
     },
-    /// A 64-bit load at constant `offset` from the object `base` (a [`FlowLocal`]).
+    /// A pointer-sized load at constant `offset` from the object `base` (a [`FlowLocal`]).
     Load {
         base: Inst,
         offset: u32,
     },
-    /// A 64-bit load from the function's frame at this offset from the entry stack pointer.
+    /// A pointer-sized load from the function's frame at this offset from the entry stack pointer.
     FrameLoad(i32),
-    /// A 64-bit load from a constant address.
+    /// A pointer-sized load from a constant address.
     GlobalLoad(Va),
     /// A value that may hold an object of unknown class (a load from memory no cell names,
     /// the result of an indirect call, a register's entry value): no class for the local. Why
@@ -498,7 +501,7 @@ pub enum FlowKind {
         callee: Va,
         slot: u8,
     },
-    /// Stored (64 bits) at constant `offset` into the object `base`.
+    /// Stored (pointer-sized) at constant `offset` into the object `base`.
     Store {
         base: Inst,
         offset: u32,
@@ -508,10 +511,10 @@ pub enum FlowKind {
         base: Inst,
         offset: u32,
     },
-    /// Stored (64 bits) into the frame slot at this offset.
+    /// Stored (pointer-sized) into the frame slot at this offset.
     FrameStore(i32),
     FrameStoreOther(i32),
-    /// Stored (64 bits) at a constant address.
+    /// Stored (pointer-sized) at a constant address.
     GlobalStore(Va),
     GlobalStoreOther(Va),
     /// A constant other than 0 stored at the address `global` (`value` is the store): a code
@@ -602,7 +605,7 @@ impl FlowKind {
     }
 }
 
-/// A call through a vtable slot (CLASSES.md part 2): `load(load(object + offset) + 8 * slot)`
+/// A call through a vtable slot (CLASSES.md part 2): `load(load(object + offset) + pointer_bytes * slot)`
 /// with the object, or a pointer into it, as the first argument.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct VirtualCall {
@@ -658,6 +661,7 @@ impl Types {
         self.first_role = 0;
         self.calls.clear();
         self.vcalls.clear();
+        self.stack_vcalls.clear();
         self.this_reg = None;
         self.result_class = None;
         self.flow_locals.clear();

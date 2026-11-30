@@ -46,7 +46,7 @@ display), `entry()`.
 
 A type `Ty` is a bit width from 1 to 512 (`Ty::I1 … I512`, `Ty::new(bits)`). No signedness, no float types,
 no pointers: the operation says how bits are read. `Ty::VOID` (width 0) only marks "no value".
-The address type is `isa.ptr_ty()` (64 bits on the supported targets).
+The address type is `isa.ptr_ty()` (32 bits on IA-32 and 64 bits on x86-64).
 
 `Value` is a concrete bit vector with its type (eight `u64` limbs, `Copy`, bits above the width always
 zero). It has the arithmetic the evaluator needs (`add`, `mul`, `udiv_rem`, `shl`, `sext`, `extract`,
@@ -267,6 +267,52 @@ x86 SSE returns: a NaN operand quieted (bit 22 or 51 set), the first NaN operand
 sign and the top of its payload. `fmin`/`fmax` kinds `ieee`/`num` follow AArch64 (a signalling NaN wins over a
 quiet one, then the first operand). Tests check this against the host CPU.
 
+### x87 store conversion (pure)
+
+`x87storem32 payload, fcw, empty` takes the raw binary80 encoding (`I80`), x87 control word
+(`I16`), and physical slot empty bit (`I1`). It rounds directly to binary32 using FCW.RC,
+ignoring FCW.PC. Empty slots raise stack fault and invalid operation regardless of the payload.
+The x87 mask bits select the results for invalid, overflow and underflow; unmasking any of them
+suppresses the store. Unmasked precision does not suppress it. The result is `I64`: bits 0–31
+hold the binary32 encoding (zero if suppressed), bits 32–47 hold the newly raised FSW bits,
+including C1 (rounding increased magnitude) and ES/B for a newly unmasked exception, and bit 48
+is one when the store is enabled. All remaining bits are zero. This does not inspect or change
+memory or architectural state, deliver exceptions, or include any prior FSW bits.
+
+### x87 multiply by binary32 (pure)
+
+`x87mulm32 payload, source, env` models `FMUL m32` after pending-exception and memory checks.
+It rounds the integer product of the normalized significands.
+
+### x87 add binary32 (pure)
+
+`x87addm32 payload, source, env` models `FADD m32` after the same checks. It aligns the
+significands before adding or subtracting magnitudes and retains a sticky low bit for a
+nonzero tail beyond the alignment window. Exact cancellation and opposite-sign zeros give
+negative zero only for RC=down; like-signed zeros keep their sign.
+
+Both ops take the raw ST(0) binary80 encoding (`I80`), raw binary32 memory operand (`I32`),
+and `I17` with FCW in bits 0–15 and an empty-slot bit in bit 16. The operands cannot be
+swapped. FCW selects precision, rounding and exception masks; no binary64 intermediate is
+involved. Unmasked invalid or denormal operand exceptions suppress the register write;
+unmasked overflow/underflow commit an exponent-adjusted result, and unmasked precision also
+commits.
+
+The `I128` result contains the following deterministic fields (all other bits are zero):
+
+| Bits | Field |
+| --- | --- |
+| 0–79 | Result encoding, or zero when suppressed. See the markers below for placeholders. |
+| 80–95 | Newly raised FSW exception bits and C1 (rounding increased magnitude); no ES/B or old sticky bits. |
+| 96 | Commit the result to ST(0). |
+| 97 | Reserved PC (`01`) reached rounding of a finite, nonzero result. The result sign and pre-rounding exceptions are provided; magnitude, OE/UE/PE and C1 are zero placeholders. |
+| 98 | A committed NaN tie has equal significands and opposite signs. The encoding is a quiet NaN with zero placeholders for the sign and fraction payload below the quiet bit. |
+
+The lifter substitutes explicit `undef` values only for the marked fields, classifies the
+committed payload for the tag, and derives ES/B from newly raised unmasked exceptions. TOP
+and the other slots do not change; C0/C2/C3 are undefined after completion. The op itself
+accesses no memory or registers and does not deliver an exception.
+
 ### Lane-wise ops
 
 An op marked L with lane width `l` (text suffix `.x8` … `.x256`) applies the scalar op to each lane
@@ -301,6 +347,7 @@ These read or change state; their order within a block is their effect order.
 | `SetReg` | `setreg rax, v1` | register form: write a register; the value has the register's width |
 | `Load` | `v2:32 = load v1` | little-endian read of `w/8` bytes at address `a` (`ta` = address type; `w` a multiple of 8) |
 | `Store` | `store v1, v2` | little-endian write of `b` (`tb` a multiple of 8) at address `a` |
+| `StoreCheckedIf` | `storecheckedif v1, v2, v3` | check write permission over all four bytes at `a` (`ta` = address type); fault on the first denied byte; otherwise write `b` (`I32`) little-endian only if `c` (`I1`) is true |
 | `Call` | `v3 = call v1 direct=0x401000 noreturn mem=read [rdi, rsp] -> {rax} clobbers {rcx}` | section 4 |
 | `CallDef` | `v4:64 = calldef v3, rax` | SSA form: the value of a register after the call |
 | `Unknown` | `v5 = unknown unlifted mem=rw [rax] -> {rax, zf}` | an effect that is not modelled; section 4 |
@@ -309,7 +356,7 @@ These read or change state; their order within a block is their effect order.
 | `Result` | `v8:32 = result v7, 0` | result `k` of an intrinsic |
 | `TrapIf` | `trapif.de v1` | trap with the given kind when the 1-bit operand is 1 |
 
-Memory has no types and no SSA: loads, stores, calls and unknown effects stay in order. Addresses are
+Memory has no types and no SSA: loads, stores, checked stores, calls and unknown effects stay in order. Addresses are
 values of the address type; address arithmetic is ordinary `add`/`mul`.
 
 Trap kinds: `de` (divide error), `bp` (breakpoint), `ud` (invalid opcode), `of` (overflow), `br` (bound
@@ -344,15 +391,18 @@ registers they *read* (the snapshot) and which they may *write*; later analysis 
   callee `writes` is the result registers and `clobbers` the rest of `abi.call_clobbers`
   (`abi.call_site_sets()`; an ISA may count more state as results, see X86.md). Facts about the callee (a
   summary) may replace all three: a register in neither set is preserved across the call. The return
-  address is not modelled: no push is emitted and the stack pointer after the call is the one before it
-  (premise P4). A call discovery proved not to return has `noreturn` set and is followed by `Unreachable`.
+  address push is abstracted away. On IA-32 the lifter models a proven callee cleanup with an add
+  to the caller's stack pointer. When the cleanup is unknown, the call can write the stack pointer
+  through a `CallDef`. Long-mode calls leave the stack pointer unchanged. A call discovery proved
+  not to return has `noreturn` set and is followed by `Unreachable`.
 - `Unknown`: no operand. Read list: the registers the instruction may read; `writes`: the registers it may
   write (the decoder's access sets bound both; a lifter does not clobber what the instruction really
   writes); `mem`: `none`, `read` or `rw`; `reason`.
 - `Return`: no operand. Read list: candidate result registers, callee-saved registers, stack pointer
   (`abi.return_reads`). The lifter applies the return instruction's own stack adjustment before it (x86
   `ret` adds the return address size, `ret n` adds `n` more), so a balanced function returns with the
-  stack pointer at its entry value plus `abi.return_address_bytes`.
+  stack pointer at its entry value plus `abi.return_address_bytes` and any encoded cleanup.
+  IA-32 returns can carry `pop=N` in their site metadata to record the cleanup immediate.
 - `TailCall`: the target operand; read list: candidate argument registers, callee-saved registers, stack
   pointer (`abi.tail_call_reads`). `IndirectJump`: the target operand; read list: every register the
   unknown continuation could read (conservatively all general-purpose registers and the stack pointer).
@@ -411,7 +461,8 @@ Operands by instruction (examples are in section 3):
 - pure ops: values separated by commas; `extract v, lo`; `insert v, v, lo`; `shuffle.xN v, v, [i, …, z]`;
   `const number`; `undef.<reason>` has none, except `undef.clobber reg`;
 - `getreg reg`, `entryreg reg`, `setreg reg, value`, `calldef value, reg`, `effectdef value, reg`,
-  `result value, index`, `load value`, `store address, value`, `trapif.<kind> value`, `trap.<kind>`;
+  `result value, index`, `load value`, `store address, value`, `storecheckedif address, value, commit`,
+  `trapif.<kind> value`, `trap.<kind>`;
 - `call target ["direct=" number] ["noreturn"] ["mem=" m] reads "->" sets`;
   `unknown reason "mem=" m reads "->" sets`, where `sets := (regset | set) ["clobbers" (regset | set)]` (the
   write set, then the clobber set when it is not empty); `intrinsic name "(" values ")"`;
@@ -475,16 +526,18 @@ or `eval_small` with `u64` operands when every width is at most 64 bits and the 
 **Registers.** `RegState` holds one `Value` per register (`zeroed`, `random(isa, seed)`, `set`, `get`).
 After a run `interp.regs()` is the final register state (register form; in SSA form the entry state).
 
-**Memory.** `Memory::new(seed)`: sparse, byte-granular, all 2^64 addresses readable and writable, nothing
-faults. A byte never written reads as `Memory::background(seed, address)`, a fixed pseudo-random function,
+**Memory.** `Memory::new(seed)`: sparse, byte-granular, all 2^64 addresses readable and writable by
+default. A byte never written reads as `Memory::background(seed, address)`, a fixed pseudo-random function,
 so two runs with the same seed see the same unknown memory whatever they touch. Pages of 4 KiB are
 created by writes only, and only the 8-byte words written are filled with their background; a read of a
 page nothing wrote computes it (checks on random states read and write through random pointers: one
 fresh page per access, which made page filling most of the AST check's time). `read`/`write` bytes,
 `load`/`store` values (little-endian), `reset`. `record_accesses(true)` makes the memory log every access
 (`Access { addr, len, write }`, in order): a harness comparing with a real CPU preloads its mapped bytes
-with `write`, starts recording, runs, and decides from `accesses()` whether the machine would have faulted
-(the IR itself has no notion of an unmapped address).
+with `write`, starts recording, runs, and decides from `accesses()` whether an ordinary load or store would
+have faulted. `StoreCheckedIf` instead checks at execution time, before any destination data access.
+`Memory::set_write_ranges` restricts the check to the union of the supplied ranges; `set_read_only` denies
+those bytes with or without a map. Checks themselves do not add `Access` records.
 
 **Oracle.** Everything the IR leaves open is asked of the `Oracle`:
 
@@ -514,7 +567,9 @@ through its pointer arguments.
 
 | Event | Recorded by |
 | --- | --- |
-| `Store { addr, value }` | every `Store` (the value carries its width) |
+| `WriteCheck { addr, len }` | every `StoreCheckedIf`, regardless of predicate or permission |
+| `WriteFault { addr }` | a denied `StoreCheckedIf`; `addr` is the first denied byte (ends the run) |
+| `Store { addr, value }` | every `Store` and every checked store that writes (the value carries its width) |
 | `Call { target, direct, snapshot }` | every `Call`, before the oracle is asked |
 | `Unknown { reason, snapshot }` | every `Unknown` |
 | `Intrinsic { id, args }` | impure intrinsics only |
@@ -527,8 +582,8 @@ Snapshots are `ListRef`s into the trace: `trace.regs(list)`, `trace.values(list)
 accesses and pure computation are not events. `trace.describe(event, isa)` prints one event.
 
 **Equivalence.** `a.first_difference(&b, &TraceCompare, isa)` is `None` when the traces are equal and
-otherwise explains the first difference (event index, what differs, both events). Provenance is not
-compared. A static call target present on one side only is not a difference. Options:
+otherwise explains the first difference (event index, what differs, both events). Only `WriteFault`
+compares provenance, for the faulting instruction address. A static call target present on one side only is not a difference. Options:
 `common_registers_only` compares each pair of snapshots on the registers present in both (needed across a
 pass that narrows snapshots); `ignore_stores: Some(range)` skips stores into an address range (needed across
 a pass that removes stores to promoted stack slots); `dropped_clobbers: Some(seed)` accepts a `Call`/`TailCall`
@@ -554,7 +609,8 @@ registers and the stores of one lifted instruction with a native execution.
   so commuting `fadd`/`fmul` changes traces on NaN inputs with different payloads.
 - Trapping: `udiv sdiv urem srem` and `TrapIf` trap where they stand. Do not move them across stores, calls
   or other traps, and do not delete them unless the trap is proven impossible.
-- Calls, unknown effects, impure intrinsics, loads and stores keep their relative order. A `Load` may only
+- Calls, unknown effects, impure intrinsics, loads, stores and checked stores keep their relative order. A
+  checked store may fault even with a false predicate and is not an unconditional memory definition. A `Load` may only
   be removed or moved under the conditions ARCHITECTURE.md gives.
 - After a pass: the verifier must accept the function (V2).
 
@@ -657,12 +713,12 @@ stall a whole-program run).
 
 - At most 256 registers per ISA, 512-bit values, 65,535 block arguments per edge, switch selectors of at
   most 64 bits.
-- `mulhiu`/`mulhis` up to 256 bits; float ops only binary32/binary64 (x87 extended and binary16 are not
-  expressible; they stay `Unknown` or intrinsics).
+- `mulhiu`/`mulhis` up to 256 bits; general float ops only binary32/binary64. `x87storem32` and
+  `x87mulm32` and `x87addm32` are dedicated operations, not general binary80 arithmetic.
 - No atomic or volatile marking on `Load`/`Store`; `lock`-prefixed instructions lift to their sequential
   semantics or an intrinsic, at the lifter's choice.
-- The memory model never faults and has no notion of mapped ranges or permissions; the interpreter cannot
-  detect an invalid load being introduced, only a changed trace.
+- Ordinary memory operations do not fault in the interpreter, so an invalid load being introduced is not
+  detected by a fault, only by a changed trace. Only `StoreCheckedIf` checks permissions at execution time.
 - `HashOracle` calls do not write memory unless `scribble` is set, so a pass that wrongly forwards a store
   across a call is only caught with `scribble` (or a modelling oracle).
 - Evaluation of 256/512-bit division is bit-serial (slow, exact); everything up to 128 bits uses native

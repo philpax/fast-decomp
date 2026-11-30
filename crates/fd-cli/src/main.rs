@@ -52,7 +52,7 @@ const COMMANDS: &[Command] = &[
         name: "info",
         usage: "info FILE",
         about: "Format, architecture, sections, imports, function hints, debug pointers; and the\n\
-                discovery counters when the image is x86-64.",
+                discovery counters when the image is x86 or x86-64.",
         flags: &[JOBS, PDB, NO_DEBUG, NO_LIBSIG, COMPILER, LIBSIG, NO_CLASS_METADATA],
         run: cmd_info,
     },
@@ -297,7 +297,8 @@ const COMMANDS: &[Command] = &[
         usage: "vtables FILE [--jobs N]",
         about: "The tables of virtual functions (vtables.tsv's rows): address point, class name when\n\
                 known, evidence, slot, function, installers. Analyses every function (no text is\n\
-                written).",
+                written). On PE32, instead lists validated MSVC RTTI address points, code-pointer\n\
+                prefixes and PMDs without the function-analysis pass.",
         flags: &[
             JOBS,
             PDB,
@@ -620,7 +621,7 @@ mod serve;
 
 fn general_help() -> String {
     let mut s = String::from(
-        "fast-decomp: a fast static decompiler for x86-64 PE and ELF images\n\nusage: fast-decomp COMMAND FILE [OPTIONS]\n\ncommands:\n",
+        "fast-decomp: a fast static decompiler for x86 and x86-64 PE and ELF images\n\nusage: fast-decomp COMMAND FILE [OPTIONS]\n\ncommands:\n",
     );
     for c in COMMANDS {
         s.push_str(&format!("  {}\n", c.usage.replace('\n', "\n      ")));
@@ -840,7 +841,7 @@ fn cmd_info(args: &Args) -> Result<ExitCode, Failure> {
         fd_pipeline::load_image(&args.file).map_err(|e| usage_error(format!("{}: {e}", args.file)))?;
     let mut text = String::new();
     fd_pipeline::image_info(&image, &mut text);
-    if image.arch() == fd_pipeline::Arch::X86_64 {
+    if image.arch().x86_bitness().is_some() {
         let dir = Path::new(&args.file).parent();
         let session = Session::open_image(image, &args.options()?, Default::default(), dir)
             .map_err(|e| usage_error(format!("{}: {e}", args.file)))?;
@@ -882,7 +883,7 @@ fn cmd_info(args: &Args) -> Result<ExitCode, Failure> {
             None => text.push_str("debug names  none\n"),
         }
     } else {
-        text.push_str("\nfunctions    not discovered: only x86-64 images are decompiled so far\n");
+        text.push_str("\nfunctions    not discovered: only x86 and x86-64 images are decompiled\n");
     }
     out(&text)?;
     Ok(ExitCode::SUCCESS)
@@ -1541,6 +1542,10 @@ fn cmd_class(args: &Args) -> Result<ExitCode, Failure> {
 
 fn cmd_vtables(args: &Args) -> Result<ExitCode, Failure> {
     let session = open_session(args)?;
+    if fd_pipeline::fd_classes::rtti::pe32::applies_to(session.image()) {
+        print_with(|buffer| fd_pipeline::write_pe32_vtables(buffer, &session))?;
+        return Ok(ExitCode::SUCCESS);
+    }
     let index = data_index(&session)?;
     let view = session.view();
     print_with(|buffer| fd_pipeline::write_vtables(buffer, &session, &view, index))?;

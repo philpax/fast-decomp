@@ -144,9 +144,17 @@ pub(crate) fn remove(
     if facts.sources.is_empty() || facts.is_check.is_none() {
         return None;
     }
+    if scan.unclassified_checked_write {
+        return None;
+    }
     // The candidate slot: 8 bytes on the entry base, every store a canary value with one mask.
     let (slot, source, mask) = scan.slots.iter().enumerate().find_map(|(index, slot)| {
-        if slot.base != Some(0) || slot.size() != 8 || slot.stores == 0 || slot.loads == 0 {
+        if slot.base != Some(0)
+            || slot.size() != 8
+            || slot.stores == 0
+            || slot.loads == 0
+            || slot.checked_write
+        {
             return None;
         }
         let mut found: Option<(usize, Option<Val>)> = None;

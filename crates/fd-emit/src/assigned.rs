@@ -275,6 +275,11 @@ impl AssignedScratch {
                 state = self.expr(ast, addr, state);
                 state = self.expr(ast, value, state);
             }
+            Stmt::StoreCheckedIf { addr, value, commit } => {
+                state = self.expr(ast, addr, state);
+                state = self.expr(ast, value, state);
+                state = self.expr(ast, commit, state);
+            }
             Stmt::Effect(effect) => state = self.effect(ast, effect, state),
             Stmt::Exit(effect) => {
                 let end = self.effect(ast, effect, state);

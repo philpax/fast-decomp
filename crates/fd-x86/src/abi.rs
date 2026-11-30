@@ -10,7 +10,7 @@ use crate::regs::*;
 /// (clear at every call and return, premise P3), `mxcsr` and `fpcw` (control bits are preserved;
 /// MXCSR's status bits are not modelled), the FS and GS bases.
 const COMMON_CLOBBERS: RegSet =
-    STATUS_FLAG_SET.union(YMM_HI_ALL).union(FPR_ALL).union(RegSet::from_regs(&[FPSW, FPTW, AVX512]));
+    STATUS_FLAG_SET.union(YMM_HI_ALL).union(X87_STACK).union(RegSet::from_regs(&[AVX512]));
 
 const SYSV_INT_ARGS: [RegId; 6] = [RDI, RSI, RDX, RCX, R8, R9];
 const SYSV_VEC_ARGS: [RegId; 8] = [XMM0, XMM1, XMM2, XMM3, XMM4, XMM5, XMM6, XMM7];
@@ -31,6 +31,7 @@ pub static SYSV: AbiDesc = AbiDesc {
         .union(XMM_ALL)
         .union(COMMON_CLOBBERS),
     stack_align: 16,
+    stack_slot_bytes: 8,
     return_address_bytes: 8,
     link: None,
     entry_values: &[(DF, 0)],
@@ -54,10 +55,38 @@ pub static WIN64: AbiDesc = AbiDesc {
     call_clobbers: RegSet::from_regs(&[RAX, RCX, RDX, R8, R9, R10, R11, XMM0, XMM1, XMM2, XMM3, XMM4, XMM5])
         .union(COMMON_CLOBBERS),
     stack_align: 16,
+    stack_slot_bytes: 8,
     return_address_bytes: 8,
     link: None,
     entry_values: &[(DF, 0)],
 };
+
+/// System V i386. Floating-point results use the x87 state.
+pub static SYSV32: AbiDesc = AbiDesc {
+    name: "sysv-i386",
+    int_args: &[],
+    vec_args: &[],
+    args_share_positions: false,
+    int_results: &[RAX, RDX],
+    vec_results: &[],
+    callee_saved: RegSet::from_regs(&[RBX, RBP, RSI, RDI]),
+    sp: RSP,
+    shadow_space: 0,
+    red_zone: 0,
+    call_clobbers: RegSet::from_regs(&[RAX, RCX, RDX, AVX512])
+        .union(XMM32)
+        .union(YMM_HI32)
+        .union(X87_STACK)
+        .union(STATUS_FLAG_SET),
+    stack_align: 16,
+    stack_slot_bytes: 4,
+    return_address_bytes: 4,
+    link: None,
+    entry_values: &[(DF, 0)],
+};
+
+/// Windows x86. ECX and EDX are candidate inputs while the convention is open.
+pub static WIN32: AbiDesc = AbiDesc { name: "windows-x86", int_args: &[RCX, RDX], stack_align: 4, ..SYSV32 };
 
 /// The write and clobber sets of a call to a callee nothing is known about.
 ///
@@ -66,7 +95,7 @@ pub static WIN64: AbiDesc = AbiDesc {
 /// registers with the status and tag words (`long double`, returned in `st(0)` by System V and
 /// by mingw on Windows). Everything else the ABI lets a callee change is clobbered (premise P1).
 pub const fn call_sets(abi: &AbiDesc) -> (RegSet, RegSet) {
-    let mut writes = abi.call_results().union(FPR_ALL).union(RegSet::from_regs(&[FPSW, FPTW]));
+    let mut writes = abi.call_results().union(X87_STACK);
     let mut i = 0;
     while i < abi.vec_results.len() {
         let reg = abi.vec_results[i];

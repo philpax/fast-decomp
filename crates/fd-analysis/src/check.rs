@@ -98,6 +98,7 @@ struct FrameOracle<'a> {
     /// Per call (by provenance) the end of its possible argument area, as an entry offset.
     areas: &'a [(Va, i64)],
     entry_sp: u64,
+    ptr: Ty,
     scribble: bool,
     /// Hashes of what callees read, in order.
     log: Vec<u64>,
@@ -195,11 +196,16 @@ impl Oracle for FrameOracle<'_> {
         let size = u64::from(self.options.object_bytes);
         for (i, (&reg, value)) in effect.regs.iter().zip(effect.values).enumerate() {
             // A clobbered register holds no pointer (P1), and the simplifier may drop it.
-            let clobbered = HashOracle::clobber_value(self.inner.seed, reg, Ty::I64) == *value;
-            if reg == self.options.sp || value.bits() != 64 || clobbered {
+            let clobbered = HashOracle::clobber_value(self.inner.seed, reg, self.ptr) == *value;
+            if reg == self.options.sp || value.bits() != self.ptr.bits() || clobbered {
                 continue;
             }
             let p = value.low_u64();
+            // Random register values that would cross the 32-bit address-space boundary
+            // are not useful test pointees. The synthetic frame never reaches either end.
+            if self.ptr == Ty::I32 && (p < size || p + size > 1 << 32) {
+                continue;
+            }
             let start = match self.options.escape_rule {
                 EscapeRule::WholeFrame => p.wrapping_sub(size),
                 EscapeRule::Floor => p,
@@ -291,7 +297,7 @@ impl FrameChecker {
     ) -> Result<Option<(u64, bool)>, String> {
         let isa = before.isa();
         let mut regs = edge_biased_state(isa, seed);
-        let entry_sp = STACK_BASE + (seed % 4096) * 16;
+        let entry_sp = stack_base(isa) + (seed % 4096) * 16;
         let tls: Vec<RegId> = options
             .canary
             .iter()
@@ -303,12 +309,12 @@ impl FrameChecker {
         let near = |value: u64, base: u64| value.wrapping_sub(base.wrapping_sub(WINDOW)) < 2 * WINDOW;
         for (index, desc) in isa.regs.iter().enumerate() {
             let reg = RegId(index as u16);
-            if reg == options.sp || tls.contains(&reg) || desc.bits != 64 {
+            if reg == options.sp || tls.contains(&reg) || desc.bits != isa.ptr_bits {
                 continue;
             }
             let value = regs.get(reg).low_u64();
             if near(value, entry_sp) || near(value, TLS_BASE) {
-                regs.set_u64(reg, value ^ (1 << 44));
+                regs.set_u64(reg, value ^ if isa.ptr_bits == 32 { 1 << 28 } else { 1 << 44 });
             }
         }
         regs.set_u64(options.sp, entry_sp);
@@ -332,7 +338,16 @@ impl FrameChecker {
             let log = core::mem::take(&mut self.logs[i]);
             let areas = &self.areas;
             let scribble = scribble && !options.independent_answers;
-            let mut oracle = FrameOracle { inner, options, areas, entry_sp, scribble, log, uninit: false };
+            let mut oracle = FrameOracle {
+                inner,
+                options,
+                areas,
+                entry_sp,
+                ptr: isa.ptr_ty(),
+                scribble,
+                log,
+                uninit: false,
+            };
             oracle.log.clear();
             self.interp.run(func, &regs, memory, &mut oracle, options.step_limit, trace);
             uninit |= i == 1 && oracle.uninit;
@@ -461,6 +476,10 @@ fn private_bytes(
 /// The register state a run of [`FrameChecker`] uses for `seed` (for reproducing a failure).
 pub fn run_state(isa: &IsaDesc, sp: RegId, seed: u64) -> RegState {
     let mut regs = edge_biased_state(isa, seed);
-    regs.set_u64(sp, STACK_BASE + (seed % 4096) * 16);
+    regs.set_u64(sp, stack_base(isa) + (seed % 4096) * 16);
     regs
+}
+
+fn stack_base(isa: &IsaDesc) -> u64 {
+    if isa.ptr_bits == 32 { 0x7ffd_000c } else { STACK_BASE }
 }

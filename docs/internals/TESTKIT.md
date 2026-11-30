@@ -215,6 +215,14 @@ On any other host, or with the crate feature `no-native` (which exists to test t
 `NativeRunner::new` returns `Error::Unsupported` and `skip_without_native!()` prints
 `skipped: native execution needs an x86-64 Linux host` and returns from the test.
 
+### IA-32 execution
+
+`NativeRunner::new_ia32()` uses flat compatibility-mode segments in the same ptrace child.
+The harness keeps its original long-mode selectors for memory management, and the syscall
+filter rejects IA-32 syscalls. Test regions are below 4 GiB. The first eight GPR and vector
+slots carry active machine state, `rip` holds EIP, and the runner requires zero FS/GS bases.
+The `no-native` feature keeps both modes unavailable.
+
 ## Instruction generator
 
 ```rust

@@ -1,13 +1,15 @@
 //! Semantics of the general-purpose (integer) instructions.
 
-use fd_ir::{Inst, IntCC, Op, TrapKind, Ty, UndefReason};
+use fd_ir::{Inst, IntCC, Op, RegId, TrapKind, Ty, UndefReason};
 use iced_x86::{Code, Mnemonic as M, Register};
 
 use crate::cx::{Bail, FlagSrc, Lifter, R};
 use crate::flags::{self, AF, CF, OF, PF, SF, ZF};
 use crate::intrinsics;
 use crate::lift::Class;
-use crate::regs::{self, RAX, RBP, RBX, RCX, RDX, RSP};
+use crate::regs::{self, GprLoc, RAX, RBP, RBX, RCX, RDI, RDX, RSI, RSP};
+
+const PUSHA_REGS: [RegId; 8] = [RAX, RCX, RDX, RBX, RSP, RBP, RSI, RDI];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Shift {
@@ -74,8 +76,14 @@ impl Lifter<'_, '_> {
             M::Test => self.logic(Op::And, false),
             M::Push => self.push(),
             M::Pop => self.pop(),
-            M::Leave if ins.code() == Code::Leaveq => self.leave(),
-            M::Enter if ins.code() == Code::Enterq_imm16_imm8 => self.enter(),
+            M::Pusha if self.ptr_ty() == Ty::I32 => self.push_all(16),
+            M::Pushad if self.ptr_ty() == Ty::I32 => self.push_all(32),
+            M::Popa if self.ptr_ty() == Ty::I32 => self.pop_all(16),
+            M::Popad if self.ptr_ty() == Ty::I32 => self.pop_all(32),
+            M::Leave if matches!(ins.code(), Code::Leaved | Code::Leaveq) => self.leave(),
+            M::Enter if matches!(ins.code(), Code::Enterd_imm16_imm8 | Code::Enterq_imm16_imm8) => {
+                self.enter()
+            }
             M::Xchg => {
                 let (a, b) = (self.read(0)?, self.read(1)?);
                 self.write(0, b)?;
@@ -191,6 +199,76 @@ impl Lifter<'_, '_> {
                 let v = self.c(Ty::I1, u64::from(ins.mnemonic() == M::Std));
                 self.set(regs::DF, v);
                 Ok(())
+            }
+            M::Wait if self.ptr_ty() == Ty::I32 => self.x87_wait(),
+            M::Fabs | M::Fchs if self.ptr_ty() == Ty::I32 => self.x87_change_sign(ins.mnemonic() == M::Fchs),
+            M::Fld if ins.code() == Code::Fld_m32fp && self.ptr_ty() == Ty::I32 => self.x87_fld_mem(Ty::I32),
+            M::Fld if ins.code() == Code::Fld_m64fp && self.ptr_ty() == Ty::I32 => self.x87_fld_mem(Ty::I64),
+            M::Fld if ins.code() == Code::Fld_sti && self.ptr_ty() == Ty::I32 => {
+                self.x87_fld_sti(ins.op0_register().number())
+            }
+            M::Fxch if ins.code() == Code::Fxch_st0_sti && self.ptr_ty() == Ty::I32 => {
+                self.x87_fxch_sti(ins.op1_register().number())
+            }
+            M::Fcomi | M::Fcomip | M::Fucomi | M::Fucomip
+                if self.ptr_ty() == Ty::I32
+                    && matches!(
+                        ins.code(),
+                        Code::Fcomi_st0_sti
+                            | Code::Fcomip_st0_sti
+                            | Code::Fucomi_st0_sti
+                            | Code::Fucomip_st0_sti
+                    ) =>
+            {
+                self.x87_compare_eflags(
+                    ins.op1_register().number(),
+                    matches!(ins.mnemonic(), M::Fucomi | M::Fucomip),
+                    matches!(ins.mnemonic(), M::Fcomip | M::Fucomip),
+                )
+            }
+            M::Fcom | M::Fcomp
+                if self.ptr_ty() == Ty::I32
+                    && matches!(ins.code(), Code::Fcom_st0_sti | Code::Fcomp_st0_sti) =>
+            {
+                self.x87_compare_status_sti(
+                    ins.op1_register().number(),
+                    u64::from(ins.code() == Code::Fcomp_st0_sti),
+                )
+            }
+            M::Fcom if ins.code() == Code::Fcom_m32fp && self.ptr_ty() == Ty::I32 => self.x87_fcom_m32(),
+            M::Fcompp if ins.code() == Code::Fcompp && self.ptr_ty() == Ty::I32 => {
+                self.x87_compare_status_sti(1, 2)
+            }
+            M::Fmul if ins.code() == Code::Fmul_m32fp && self.ptr_ty() == Ty::I32 => {
+                self.x87_arithmetic_m32(Op::X87MulM32)
+            }
+            M::Fadd if ins.code() == Code::Fadd_m32fp && self.ptr_ty() == Ty::I32 => {
+                self.x87_arithmetic_m32(Op::X87AddM32)
+            }
+            M::Fild if ins.code() == Code::Fild_m32int && self.ptr_ty() == Ty::I32 => self.x87_fild_m32(),
+            M::Fldz | M::Fld1 if self.ptr_ty() == Ty::I32 => {
+                self.x87_fld_zero_or_one(ins.mnemonic() == M::Fld1)
+            }
+            M::Fstp
+                if self.ptr_ty() == Ty::I32
+                    && ins.code() == Code::Fstp_sti
+                    && ins.op0_register() == Register::ST0 =>
+            {
+                self.x87_fstp_st0()
+            }
+            M::Fst | M::Fstp
+                if matches!(ins.code(), Code::Fst_m32fp | Code::Fstp_m32fp) && self.ptr_ty() == Ty::I32 =>
+            {
+                self.x87_fst_m32(ins.code() == Code::Fstp_m32fp)
+            }
+            // IA-32 no-wait snapshots do not check pending exceptions.
+            M::Fnstcw if ins.code() == Code::Fnstcw_m2byte && self.ptr_ty() == Ty::I32 => {
+                let cw = self.get(regs::FPCW);
+                self.write(0, cw)
+            }
+            M::Fnstsw if ins.code() == Code::Fnstsw_AX && self.ptr_ty() == Ty::I32 => {
+                let sw = self.get(regs::FPSW);
+                self.write_gpr(Register::AX, sw)
             }
             M::Nop | M::Endbr64 | M::Endbr32 => Ok(()),
             // Hints: the address is not accessed and cannot fault.
@@ -590,7 +668,7 @@ impl Lifter<'_, '_> {
     pub(crate) fn push_value(&mut self, value: Inst) {
         let bytes = u64::from(self.b.ty(value).bits() / 8);
         let sp = self.get(RSP);
-        let size = self.c(Ty::I64, bytes);
+        let size = self.c(self.ptr_ty(), bytes);
         let sp = self.b.sub(sp, size);
         self.b.store(sp, value);
         self.set(RSP, sp);
@@ -599,7 +677,7 @@ impl Lifter<'_, '_> {
     fn push(&mut self) -> R {
         // The operand is read before RSP changes (`push rsp` stores the old value).
         let value = self.read(0)?;
-        if !matches!(self.b.ty(value).bits(), 16 | 64) {
+        if self.b.ty(value) != Ty::I16 && self.b.ty(value) != self.ptr_ty() {
             return Err(Bail);
         }
         self.push_value(value);
@@ -608,23 +686,59 @@ impl Lifter<'_, '_> {
 
     fn pop(&mut self) -> R {
         let bits = self.op_bits(0)?;
-        if !matches!(bits, 16 | 64) {
+        if bits != 16 && bits != self.ptr_ty().bits() {
             return Err(Bail);
         }
-        let sp = self.get(RSP);
-        let value = self.b.load(Ty::bits_of(bits), sp);
-        let size = self.c(Ty::I64, u64::from(bits / 8));
-        let sp = self.b.add(sp, size);
-        self.set(RSP, sp);
+        let value = self.pop_value(Ty::bits_of(bits));
         // A memory destination is addressed with the incremented RSP; `pop rsp` keeps the value.
         self.write(0, value)
     }
 
+    fn pop_value(&mut self, ty: Ty) -> Inst {
+        let sp = self.get(RSP);
+        let value = self.b.load(ty, sp);
+        self.advance_stack(ty);
+        value
+    }
+
+    pub(crate) fn advance_stack(&mut self, ty: Ty) {
+        let sp = self.get(RSP);
+        let size = self.c(self.ptr_ty(), u64::from(ty.bits() / 8));
+        let sp = self.b.add(sp, size);
+        self.set(RSP, sp);
+    }
+
+    // Like PUSH/POP, these model completed accesses on a flat stack. The IR does not model
+    // stack-segment faults (e.g. a slot straddling 4 GiB) or partial stores on a faulting PUSHA.
+    fn push_all(&mut self, bits: u8) -> R {
+        let original_sp = self.read_loc(GprLoc { root: RSP, lo: 0, bits });
+        for root in PUSHA_REGS {
+            let value = if root == RSP { original_sp } else { self.read_loc(GprLoc { root, lo: 0, bits }) };
+            self.push_value(value);
+        }
+        Ok(())
+    }
+
+    fn pop_all(&mut self, bits: u8) -> R {
+        let ty = Ty::bits_of(u32::from(bits));
+        for root in PUSHA_REGS.into_iter().rev() {
+            if root == RSP {
+                // The saved SP/ESP slot is skipped without reading it.
+                self.advance_stack(ty);
+            } else {
+                let value = self.pop_value(ty);
+                self.write_loc(GprLoc { root, lo: 0, bits }, value);
+            }
+        }
+        Ok(())
+    }
+
     fn leave(&mut self) -> R {
         let bp = self.get(RBP);
-        let saved = self.b.load(Ty::I64, bp);
-        let eight = self.c(Ty::I64, 8);
-        let sp = self.b.add(bp, eight);
+        let ty = self.ptr_ty();
+        let saved = self.b.load(ty, bp);
+        let word = self.c(ty, u64::from(ty.bits() / 8));
+        let sp = self.b.add(bp, word);
         self.set(RSP, sp);
         self.set(RBP, saved);
         Ok(())
@@ -637,17 +751,18 @@ impl Lifter<'_, '_> {
         let frame = self.get(RSP);
         if level > 0 {
             // Copy the enclosing frame pointers, then push the new one.
-            let eight = self.c(Ty::I64, 8);
+            let ty = self.ptr_ty();
+            let word = self.c(ty, u64::from(ty.bits() / 8));
             for _ in 1..level {
-                bp = self.b.sub(bp, eight);
-                let link = self.b.load(Ty::I64, bp);
+                bp = self.b.sub(bp, word);
+                let link = self.b.load(ty, bp);
                 self.push_value(link);
             }
             self.push_value(frame);
         }
         self.set(RBP, frame);
         let sp = self.get(RSP);
-        let size = self.c(Ty::I64, u64::from(self.ins.immediate16()));
+        let size = self.c(self.ptr_ty(), u64::from(self.ins.immediate16()));
         let sp = self.b.sub(sp, size);
         self.set(RSP, sp);
         Ok(())
@@ -696,7 +811,7 @@ impl Lifter<'_, '_> {
         let old_root = self.get(RAX);
         let loaded = match bits {
             64 => dest,
-            32 => self.b.zext(Ty::I64, dest),
+            32 => self.zx(self.ptr_ty(), dest),
             _ => self.b.insert(old_root, dest, 0),
         };
         let new_root = self.b.select(equal, old_root, loaded);
@@ -727,7 +842,7 @@ impl Lifter<'_, '_> {
         for (root, offset) in [(RAX, 0), (RDX, half)] {
             let old = self.get(root);
             let part = self.b.extract(half_ty, m, offset);
-            let part = self.zx(Ty::I64, part);
+            let part = self.zx(self.ptr_ty(), part);
             let new = self.b.select(equal, old, part);
             self.set(root, new);
         }
@@ -1267,7 +1382,7 @@ impl Lifter<'_, '_> {
         let old = self.get(loc.root);
         let new = match bits {
             64 => index,
-            32 => self.b.zext(Ty::I64, index),
+            32 => self.zx(self.ptr_ty(), index),
             _ => self.b.insert(old, index, 0),
         };
         let v = self.b.select(zero, old, new);
@@ -1308,11 +1423,27 @@ impl Lifter<'_, '_> {
             Code::Loop_rel8_64_ECX
             | Code::Loope_rel8_64_ECX
             | Code::Loopne_rel8_64_ECX
-            | Code::Jecxz_rel8_64 => Some(Register::ECX),
+            | Code::Jecxz_rel8_64
+            | Code::Jecxz_rel8_32
+            | Code::Loop_rel8_32_ECX
+            | Code::Loope_rel8_32_ECX
+            | Code::Loopne_rel8_32_ECX
+            | Code::Jecxz_rel8_16
+            | Code::Loop_rel8_16_ECX
+            | Code::Loope_rel8_16_ECX
+            | Code::Loopne_rel8_16_ECX => Some(Register::ECX),
+            Code::Jcxz_rel8_32
+            | Code::Loop_rel8_32_CX
+            | Code::Loope_rel8_32_CX
+            | Code::Loopne_rel8_32_CX
+            | Code::Jcxz_rel8_16
+            | Code::Loop_rel8_16_CX
+            | Code::Loope_rel8_16_CX
+            | Code::Loopne_rel8_16_CX => Some(Register::CX),
             _ => None,
         };
         match ins.mnemonic() {
-            M::Jrcxz | M::Jecxz => {
+            M::Jrcxz | M::Jecxz | M::Jcxz => {
                 let count = self.read_gpr(counter(ins.code()).ok_or(Bail)?)?;
                 Ok(self.is_zero(count))
             }

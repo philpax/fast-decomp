@@ -71,7 +71,7 @@ The join keeps the ABI's defaults (premise P1) and refines them only by what the
 | Register | Rule |
 | --- | --- |
 | any | `Entry` at every exit → **preserved** (ARCHITECTURE.md lesson 5: gcc IPA-RA keeps values in `rcx`, `r9`, `xmm2`… across such a call) |
-| callee-saved | a `Value` or `Clobber` at some exit → **written** (a proven violation: the body leaves something else there on a path to a return; not claimed to be the caller's value); `Unknown` only at unresolved jumps → preserved by P1 there, as for any unknown callee; a *reload* from the register's own save slot that the stack stage could not promote (`ExitFrame::restored`, below) → preserved, by premises P1 and P8(b), not by proof |
+| callee-saved | a `Value` or `Clobber` at some exit → **written** (the body may leave something else there; not claimed to be the caller's value); `Unknown` only at unresolved jumps → preserved by P1 there, as for any unknown callee; a *reload* from the register's own save slot that the stack stage could not promote (`ExitFrame::restored`, below) → preserved, by premises P1 and P8(b), not by proof |
 | a default result register (`rax rdx xmm0 xmm1`, the x87 data registers, `ymm0h ymm1h`) | a `Value` or `Unknown` at some exit → **written**; otherwise → **clobbered** (proven: never a result) |
 | any other volatile register | **clobbered**: the code after a call does not depend on a non-result volatile register (P1, unchanged from the default) |
 | status flags | clobbered (the lifter always clobbers them) |
@@ -87,8 +87,15 @@ section 3, rule 5, without the conditions of promotion); the stack stage records
 exit (`ExitFrame::restored`: the snapshot's value is such a load, alone or merged with the entry
 value through block parameters), and `check_summary` accepts a register called preserved there.
 Anything else in the register at a return (a constant, a computation, a load from memory that is
-not its save slot, another register's entry value, a callee's output) is a visible overwrite and
-wins: the register is written.
+not known to be its save slot, another register's entry value, a callee's output) wins: the
+register is modeled as written.
+
+On IA-32, an unresolved call cleanup can obscure a return load's address, e.g. when a function
+pops a saved register after calling a callback. If a callee-saved output is modeled as written
+and its only non-entry return values are direct loads with addresses derived from unknown call
+ESP, direct callers report those registers in an `unproven-stack` diagnostic. This is not a
+claim that the load restores the register: the modeled outputs and unknown cleanup remain
+unchanged. A plain `ret` or an `add esp, N` after the callback does not prove either fact.
 
 Until this rule a save slot kept in memory made its register *written*, and every caller without
 its own save of that register inherited it and printed an output the callee does not have
@@ -159,6 +166,13 @@ callee may do is fixed by the kind of transfer:
 
 The lifter is given read lists to match (section 4): a tail call of an `Opaque` callee lists
 every register of `opaque_summary` in a fixpoint round, the assumption's reads in the final pass.
+
+**IA-32 stack cleanup.** A `ret` contributes its immediate (zero if absent) only when the
+stack stage proves its post-return height. A direct tail transfer contributes its target's
+proven cleanup only when the stack stage independently proves entry ESP at the transfer.
+A published, proven non-returning target contributes no exit. All returning exits must agree;
+no proof is published for an indirect or unresolved transfer, or from an `Opaque` assumption
+inside a tail cycle.
 
 **Tail cycles: the fixpoint.** The members of a tail cycle are processed in rounds (PIPELINE.md),
 each round with the previous round's summaries of the others (`Callee::Opaque`), the first with
@@ -377,7 +391,7 @@ callers).
 
 | Callee | Arguments | Evidence |
 | --- | --- | --- |
-| summary | the callee's parameter list, values from the snapshot (`None` when the callee does not read an unused parameter) and from the prepared stack arguments (`FrameInfo::stack_args`: the store that reaches the call at the position, STACK.md section 5); a stack slot the callee does not read (`ParamShape::stack_unread`) without such a store passes nothing (`Arg::unread`, `__noarg`); a position without one reaching store that some store writes, or a tail call's own incoming argument, is the slot's content at the call (`Arg::slot`). Win64, after a list that reaches the stack: the further stack arguments the call prepares, in order and without a gap, each `StackArg::only_argument` (below) | the summary's; `likely` with further stack arguments |
+| summary | the callee's parameter list, values from the snapshot (`None` when the callee does not read an unused parameter) and from the prepared stack arguments (`FrameInfo::stack_args`: the store that reaches the call at the position, STACK.md section 5); a stack slot the callee does not read (`ParamShape::stack_unread`) without such a store passes nothing (`Arg::unread`, `__noarg`); a position without one reaching store that some store writes, or a tail call's own incoming argument, is the slot's content at the call (`StackArgLoad::Frame`). IA-32 with unknown entry-relative ESP: if the callee reads a formal word and a full-word write in this block establishes its location but not its reaching value, load it from the call's ESP snapshot (`StackArgLoad::CallSpWord`). Win64, after a list that reaches the stack: the further stack arguments the call prepares, in order and without a gap, each `StackArg::only_argument` (below) | the summary's; `likely` with further stack arguments |
 | prototype | the fixed parameters (with names); variadic: the arguments the constant format describes, placed by class (System V integer / vector sequences, Win64 positions with a `double` in the integer register), else the prepared prefix | proven (identity) / likely (name only, or prefix) |
 | unknown (indirect, own cycle, no prototype) | open-decomp's prepared prefix: argument slots in order, a slot counts when prepared, the list ends at the last prepared one that holds no part of the call itself (below), unprepared slots inside it are passed-on parameters, and one holding what a call left there (its `undef.clobber`) passes nothing (`Arg::value` `None`, printed `__noarg`: premise P1); stack arguments only after a full register prefix; a passed-on parameter of the function (`extra_params`) still in its register counts as prepared. A computation a leftover merge leaves out of the list is the text's check to catch (EMIT.md section 9: the list is taken back to the argument registers; clang's `selectCheckOnClausesExpr`, a loop counter merged into `r9` before `sqlite3ErrorMsg`) | likely |
 | a virtual call whose static class is known (`InterfaceContext::virtual_args`, the second pass) | the receiver and every parameter some implementation of the slot has (Win64: one register per position, the integer one where implementations disagree), then the integer registers the call sets for its callee (`caller_sets`), in order and without a gap: an argument no implementation reads (`xor edx, edx; call [rax+0x38]` for `Close(0)`, whose `data` no `Close` uses, printed `vf7(this)` until this rule) | likely |
@@ -580,7 +594,8 @@ first), those used other than by being returned unchanged (`semantic`; `likely_u
 `result_use` records, for the ABI's first integer and first vector result register whatever the
 callee prints, what the function does with it: `Semantic` (computed with, stored, tested, a
 proven argument), `Likely` (only a `likely` argument), `Forwarded` (returned unchanged as this
-function's printed result; every register of a tail call), `None`.
+function's printed result; every register of a tail call), `None`. IA-32 also records the use of
+EDX. The whole-program demand pass can follow that word through forwarding calls.
 
 **The function's result:**
 
@@ -593,6 +608,11 @@ function's printed result; every register of a tail call), `None`.
 | both | `rax`, likely, with a note; `xmm0` when every exit computes it as a float and `rax` holds a leftover nothing else reads (TYPES.md section 1), or when leaving `xmm0` out would leave a computation out of the text and leaving `rax` out would not (section 5's second rule, per register: `clamp_sum<double>` returns its sum in `xmm0` beside a pointer the loop walks in `rax`) |
 | width: the widest of what the exits put there: an extension counts with its source width, a low-lane insertion with the lane's (in a general register too: `mov al, 1` is a `bool`, whose upper bits the ABI leaves undefined), a small constant as 32 (as 8 or 16 when some exit writes only the low part; a string literal's address in full), a `select` with its wider arm, a `calldef` with the callee's result width; the full register when the insertion's base holds a computation done for the result (section 5's second rule: `narrow_hides_computation`) | |
 | `forwarded`: at some exit the register holds another call's result | a candidate for return demand |
+
+On IA-32, the pair check looks for EAX and EDX values on every returning path. Adjacent word
+loads, forwarding an existing pair, or proven caller use of EDX can establish a `likely` pair.
+Emission preserves the two machine words in register order. The value's source type and signedness
+remain unknown.
 
 **Set for the caller** (`set_for_the_caller`). `f(); return;` and `return f();` are the same
 machine code, and so are a scratch value left in `rax` and a returned one. What the code can
@@ -619,6 +639,14 @@ link: a tail call or `call; ret` of a callee whose result is `void` is a leftove
 above), of any other callee a weak candidate, and the candidates of a chain are decided
 together by the demand of its head, which the forwarding edges carry down
 (`ResultUse::Forwarded` is recorded for what reaches a candidate too).
+
+**IA-32 written stack pointer.** When every normal exit leaves the same full-width incoming
+first stack word in EAX and every returning path stores through that pointer (directly or at a
+fixed displacement), the text retains EAX even if callers ignore it. The entry value must be
+established by a promoted stack input or a witnessed load in the entry block. Tail transfers,
+unresolved exits and opaque effects are not used as witnesses. The interface describes the
+storage flow; it does not infer a hidden result, an aggregate type or a convention. A caller's
+use or a prototype remains separate evidence about the result.
 
 ## 4. The call resolver (pipeline)
 
@@ -1166,7 +1194,7 @@ instead of once per block; fixed (output unchanged).
 ## 8. Limits
 
 - A tail call's stack argument slot that the jumping function neither writes nor reads is
-  printed as the jumper's own parameter, a slot handed on (`Arg::slot`), when the tail callee has
+  printed as the jumper's own parameter, a slot handed on (`StackArgLoad::Frame`), when the tail callee has
   a summary; a jump of an import thunk to a prototype's stack parameters is not
   (`__unset(stack_30)`).
 - A value the caller keeps for itself in a register at a callee's unread position (`mov rcx,

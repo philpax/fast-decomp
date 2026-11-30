@@ -1,8 +1,8 @@
 //! Layouts: member offsets and record sizes on the store's ABI (C's rules, `@ offset` placing a
-//! member exactly, `@size(N)` fixing the size, `packed` and `aligned` honoured), field records
-//! merged in, and the *leaves*: every scalar a record's bytes hold, with the member path that
-//! names it (`pos.x`, `items[2].count`). The text names an access by the leaf of its offset and
-//! width; an access that is no leaf prints raw.
+//! member exactly, `@size(N)` fixing the size, `packed`, `aligned` and Win32 `#pragma pack`
+//! honoured), field records merged in, and the *leaves*: every scalar a record's bytes hold,
+//! with the member path that names it (`pos.x`, `items[2].count`). The text names an access by
+//! the leaf of its offset and width; an access that is no leaf prints raw.
 
 use super::parse::{CProblem, Level};
 use super::{EnumId, Loc, Member, Origin, RecordId, Scalar, Type, TypeId, TypeStore};
@@ -88,6 +88,17 @@ fn record_loc(record: &super::Record) -> Loc {
     record.defined.unwrap_or(record.first_seen)
 }
 
+fn required_member_align(store: &TypeStore, mut ty: TypeId) -> u32 {
+    for _ in 0..64 {
+        match store.get(ty) {
+            Type::Named { to, .. } | Type::Array { of: to, .. } => ty = *to,
+            Type::Record(r) => return store.record(*r).required_align,
+            _ => break,
+        }
+    }
+    1
+}
+
 fn layout_record(
     store: &mut TypeStore,
     id: RecordId,
@@ -129,6 +140,7 @@ fn layout_record(
     let mut cursor = 0u64;
     let mut end = 0u64;
     let mut max_align = 1u32;
+    let mut required_align = 1u32;
     let mut ok = true;
     let count = members.len();
     for (k, m) in members.iter_mut().enumerate() {
@@ -163,7 +175,15 @@ fn layout_record(
                 break;
             }
         };
-        let align = if record.packed { 1 } else { align };
+        let align = if record.packed {
+            1
+        } else if let Some(pack) = record.pack {
+            let required = required_member_align(store, m.ty);
+            required_align = required_align.max(required);
+            align.min(pack).max(required)
+        } else {
+            align
+        };
         max_align = max_align.max(align);
         let offset = match m.explicit {
             Some(at) => at,
@@ -187,6 +207,11 @@ fn layout_record(
     }
     if let Some(a) = record.aligned {
         max_align = max_align.max(a);
+        // In the Microsoft ABI an explicitly aligned record carries its full final alignment
+        // into enclosing records, even if its own members already needed more than `a`.
+        if record.pack.is_some() {
+            required_align = max_align;
+        }
     }
     // Members of a structure must not overlap (in a union they all do).
     if ok && !record.is_union {
@@ -241,6 +266,7 @@ fn layout_record(
     let r = store.record_mut(id);
     r.members = members;
     r.align = max_align;
+    r.required_align = required_align;
     r.size = ok.then_some(size);
     state[index] = State::Done;
 }
@@ -515,6 +541,114 @@ mod tests {
             .iter()
             .map(|m| (m.name.clone().unwrap_or_default(), m.offset))
             .collect()
+    }
+
+    #[test]
+    fn ia32_record_layout_uses_ilp32_and_platform_alignment() {
+        let source = "struct L { char c; int *p; long l; size_t z; char d; double x; long double y; };";
+        let (sysv, problems) = laid_out(source, Abi::SysV32);
+        assert!(problems.is_empty(), "{problems:?}");
+        let (win, problems) = laid_out(source, Abi::Win32);
+        assert!(problems.is_empty(), "{problems:?}");
+        let members = |store| offsets(store, "L").into_iter().map(|(_, off)| off).collect::<Vec<_>>();
+        assert_eq!(members(&sysv), [0, 4, 8, 12, 16, 20, 28]);
+        assert_eq!(members(&win), [0, 4, 8, 12, 16, 24, 32]);
+        for abi in [&sysv, &win] {
+            for ty in ["long", "size_t", "ssize_t", "ptrdiff_t", "intptr_t", "uintptr_t", "SIZE_T"] {
+                assert_eq!(abi.size_align(abi.named(ty).unwrap()), Some((4, 4)), "{ty}");
+            }
+        }
+        assert_eq!(sysv.size_align(sysv.named("long double").unwrap()), Some((12, 4)));
+        assert_eq!(win.size_align(win.named("long double").unwrap()), Some((8, 8)));
+    }
+
+    #[test]
+    fn win32_pack_snapshots_definitions_and_preserves_nested_layout() {
+        let source = "\
+            struct Default { char tag; __int128 wide; };\n\
+            #pragma pack(push,1)\n\
+            struct Later;\n\
+            struct Pair { char tag; uint32_t value; };\n\
+            # pragma /* explicit push */ pack (push, 2) // save 1\n\
+            typedef struct Pair PairT;\n\
+            struct Mix { char lead; struct Default ordinary[2]; PairT items[2];\n\
+                union { char bytes[5]; uint32_t value; }; uint64_t tail; };\n\
+            struct Flex { char tag; struct Default tail[]; };\n\
+            struct Fixed @size(11) { char tag; int value @ 3; short tail; };\n\
+            enum Sizes { MIX_SIZE = sizeof(struct Mix) };\n\
+            #pragma pack(push)\n\
+            #pragma pack(16)\n\
+            struct Wide { char tag; __int128 wide; };\n\
+            #pragma pack(4)\n\
+            struct Four { char tag; double wide; };\n\
+            #pragma pack()\n\
+            struct Reset { char tag; __int128 wide; };\n\
+            #pragma pack(pop)\n\
+            struct AgainTwo { char tag; double wide; };\n\
+            #pragma pack(pop)\n\
+            struct AgainOne { char tag; double wide; };\n\
+            #pragma pack(pop)\n\
+            struct Later { char tag; double wide; };\n";
+        let (s, p) = laid_out(source, Abi::Win32);
+        assert!(p.is_empty(), "{p:?}");
+        for (name, members, size, align) in [
+            ("Default", &[0, 8][..], 24, 8),
+            ("Pair", &[0, 1][..], 5, 1),
+            ("Mix", &[0, 2, 50, 60, 66][..], 74, 2),
+            ("Flex", &[0, 2][..], 2, 2),
+            ("Fixed", &[0, 3, 8][..], 11, 2),
+            ("Wide", &[0, 16][..], 32, 16),
+            ("Four", &[0, 4][..], 12, 4),
+            ("Reset", &[0, 8][..], 24, 8),
+            ("AgainTwo", &[0, 2][..], 10, 2),
+            ("AgainOne", &[0, 1][..], 9, 1),
+            ("Later", &[0, 8][..], 16, 8),
+        ] {
+            let r = s.record(s.record_by_name(name).unwrap());
+            assert_eq!(
+                offsets(&s, name).into_iter().map(|(_, off)| off).collect::<Vec<_>>(),
+                members,
+                "{name}"
+            );
+            assert_eq!((r.size, r.align), (Some(size), align), "{name}");
+        }
+        assert_eq!(s.constant("MIX_SIZE").map(|(_, size)| size), Some(74));
+        let mix = s.record_by_name("Mix").unwrap();
+        let members = leaves(&s, mix);
+        for (path, offset) in [("ordinary[1].wide", 34), ("items[1].value", 56), ("value", 60)] {
+            assert!(members.iter().any(|m| m.path == path && m.offset == offset), "{path}: {members:?}");
+        }
+    }
+
+    #[test]
+    fn win32_pack_respects_required_aggregate_alignment() {
+        // Sizes and alignment agree with Clang's x86 Microsoft ABI; `packed` retains the dialect rule.
+        let source = "\
+            struct __declspec(align(16)) Wide { char tag; };\n\
+            struct __declspec(align(2)) LowDefault { char tag; double value; };\n\
+            #pragma pack(push,1)\n\
+            struct __declspec(align(16)) Explicit { char tag; double value; };\n\
+            struct Array { char tag; struct Wide values[2]; char end; };\n\
+            struct Nested { char tag; struct Array value; char end; };\n\
+            union Choice { char tag; struct Explicit value; };\n\
+            struct Low { char tag; struct LowDefault value; char end; };\n\
+            struct GNU { char tag; struct Wide value; char end; } __attribute__((packed));\n\
+            #pragma pack(pop)\n\
+            struct Default { char tag; struct Wide value; char end; };\n";
+        let (s, p) = laid_out(source, Abi::Win32);
+        assert!(p.is_empty(), "{p:?}");
+        for (name, offset, size, align) in [
+            ("Explicit", 1, 16, 16),
+            ("Array", 16, 64, 16),
+            ("Nested", 16, 96, 16),
+            ("Choice", 0, 16, 16),
+            ("Low", 8, 32, 8),
+            ("GNU", 1, 18, 1),
+            ("Default", 16, 48, 16),
+        ] {
+            let r = s.record(s.record_by_name(name).unwrap());
+            assert_eq!((r.members[1].offset, r.size, r.align), (offset, Some(size), align), "{name}");
+        }
     }
 
     #[test]

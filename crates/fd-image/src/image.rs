@@ -78,6 +78,11 @@ impl Image {
         self.t.arch
     }
 
+    /// The machine pointer size in bytes; virtual addresses in the API remain `u64`.
+    pub fn pointer_size(&self) -> u64 {
+        self.arch().pointer_size()
+    }
+
     pub fn abi(&self) -> Abi {
         self.t.abi
     }
@@ -97,6 +102,14 @@ impl Image {
     /// Parts of the file that were malformed and skipped.
     pub fn warnings(&self) -> &[LoadWarning] {
         &self.t.warnings
+    }
+
+    /// Whether a complete ELF32 dynamic segment declares relocations of non-writable mappings
+    /// (`DT_TEXTREL` or `DF_TEXTREL`). `Some(false)` also covers a confirmed absence of
+    /// `PT_DYNAMIC`. `None` means the evidence is inconclusive or the image is not ELF32.
+    /// This does not validate the relocations themselves.
+    pub fn elf32_textrel(&self) -> Option<bool> {
+        self.t.elf32_textrel
     }
 
     /// Code the loader runs, in the order the format lists it; `Main` comes first when present.
@@ -157,20 +170,11 @@ impl Image {
 
     /// The pointer stored at `va` once the image is loaded at its preferred base.
     ///
-    /// A [pointer slot](Image::pointer_slots) yields its resolved target (the relocation addend of
-    /// an ELF, the decoded target of a Mach-O chained fixup). An import slot and an ifunc slot
-    /// yield `None`: their value exists only at run time, see [`Image::import_by_slot`] and
-    /// [`Image::ifunc_slots`]. Any other mapped address yields its raw 8 bytes.
+    /// An import or ifunc slot yields `None`: its value exists only at run time, see
+    /// [`Image::import_by_slot`] and [`Image::ifunc_slots`]. A [pointer slot](Image::pointer_slots)
+    /// otherwise yields its resolved target. Any other mapped address yields its raw pointer-sized word.
     pub fn read_pointer(&self, va: u64) -> Option<u64> {
-        // The import test comes first: a lazily bound slot is also rebased (it starts out
-        // pointing at the binding helper), but what it holds when code reads it is the import.
-        if self.t.import_index_by_slot(va).is_some() {
-            return None;
-        }
-        if self.t.ifunc_slots.binary_search_by_key(&va, |p| p.slot).is_ok() {
-            return None;
-        }
-        self.t.pointer_slot(va).or_else(|| self.read_u64(va))
+        self.t.read_pointer(self.data(), va)
     }
 
     /// The file-backed parts of the executable mappings, in address order.
@@ -438,6 +442,14 @@ impl Image {
     pub fn funclet_at(&self, va: u64) -> Option<&Funclet> {
         let at = self.t.funclets.partition_point(|f| f.start < va);
         self.t.funclets.get(at).filter(|f| f.start == va)
+    }
+
+    /// Validated PE32 VC8 catch-all records associated with this exact registration prologue.
+    /// Unlike `funclets()`, these records do not imply any control flow.
+    pub fn pe32_cxx_catches(&self, parent: u64) -> &[Pe32CxxCatch] {
+        let rows = &self.t.pe32_cxx_catches;
+        let at = rows.partition_point(|r| r.parent < parent);
+        &rows[at..at + rows[at..].partition_point(|r| r.parent == parent)]
     }
 
     /// PE: the slots the load configuration names for Control Flow Guard's check function

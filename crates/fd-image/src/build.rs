@@ -112,6 +112,7 @@ pub(crate) struct Tables {
     pub arch: Arch,
     pub abi: Abi,
     pub image_base: u64,
+    pub elf32_textrel: Option<bool>,
     pub map: AddrMap,
     pub entries: Vec<EntryPoint>,
     pub sections: Vec<SectionRow>,
@@ -140,6 +141,8 @@ pub(crate) struct Tables {
     pub exception_handlers: Vec<ExceptionHandler>,
     /// Sorted by `(start, parent, kind)`.
     pub funclets: Vec<Funclet>,
+    /// In parent address order, then in try-map order.
+    pub pe32_cxx_catches: Vec<Pe32CxxCatch>,
     pub arena: String,
     pub warnings: Vec<LoadWarning>,
 }
@@ -151,6 +154,7 @@ impl Tables {
             arch,
             abi,
             image_base: 0,
+            elf32_textrel: None,
             map: AddrMap::default(),
             entries: Vec::new(),
             sections: Vec::new(),
@@ -173,6 +177,7 @@ impl Tables {
             guard_slots: [None; 2],
             exception_handlers: Vec::new(),
             funclets: Vec::new(),
+            pe32_cxx_catches: Vec::new(),
             arena: String::new(),
             warnings: Vec::new(),
         }
@@ -203,6 +208,27 @@ impl Tables {
         let i = self.pointer_slots.binary_search_by_key(&slot, |p| p.slot).ok()?;
         self.pointer_slots.get(i).map(|p| p.target)
     }
+
+    pub(crate) fn is_runtime_slot(&self, va: u64) -> bool {
+        self.import_index_by_slot(va).is_some()
+            || self.ifunc_slots.binary_search_by_key(&va, |p| p.slot).is_ok()
+    }
+
+    pub(crate) fn raw_word(&self, data: &[u8], va: u64) -> Option<u64> {
+        if self.arch.pointer_size() == 4 {
+            self.map.u32(data, va).map(u64::from)
+        } else {
+            self.map.u64(data, va)
+        }
+    }
+
+    pub(crate) fn read_pointer(&self, data: &[u8], va: u64) -> Option<u64> {
+        // A lazy import can also have a base relocation for the initial binding helper.
+        if self.is_runtime_slot(va) {
+            return None;
+        }
+        self.pointer_slot(va).or_else(|| self.raw_word(data, va))
+    }
 }
 
 /// Loader-side view: the file bytes plus the tables being filled.
@@ -232,7 +258,15 @@ impl<'d> Builder<'d> {
         }
     }
 
-    pub(crate) fn set_mappings(&mut self, raw: Vec<Mapping>) {
+    pub(crate) fn set_mappings(&mut self, mut raw: Vec<Mapping>) {
+        if self.t.arch == Arch::X86 {
+            let limit = u64::from(u32::MAX) + 1;
+            let before = raw.len();
+            raw.retain(|m| m.va.saturating_add(m.mem_size) <= limit);
+            if raw.len() != before {
+                self.warn(Table::Mappings, "mapping outside the 32-bit address space dropped", 0);
+            }
+        }
         let (map, repairs) = AddrMap::build(raw);
         self.t.map = map;
         for _ in 0..repairs.invalid.min(1) {
@@ -313,10 +347,18 @@ impl<'d> Builder<'d> {
         self.t.map.u64(self.data, va)
     }
 
-    /// The pointer stored at `va` as the loaded image would see it: the rebased target when `va`
-    /// is a pointer slot, the raw bytes otherwise. Needs sorted pointer slots.
+    /// The pointer stored at `va` as the loaded image would see it. Requires indexed imports
+    /// and sorted rebased/ifunc slots when the format provides them.
     pub(crate) fn va_pointer(&self, va: u64) -> Option<u64> {
-        self.t.pointer_slot(va).or_else(|| self.va_u64(va))
+        self.t.read_pointer(self.data, va)
+    }
+
+    pub(crate) fn word_size(&self) -> u64 {
+        self.t.arch.pointer_size()
+    }
+
+    pub(crate) fn va_word(&self, va: u64) -> Option<u64> {
+        self.t.raw_word(self.data, va)
     }
 
     // ---- rows --------------------------------------------------------------------------------
@@ -329,7 +371,7 @@ impl<'d> Builder<'d> {
     /// length comes from a header use it: the array may lie in zero-fill, where every read
     /// succeeds and the claimed length is the only bound.
     pub(crate) fn max_pointers(&self) -> u64 {
-        self.data.len() as u64 / 8 + 1
+        self.data.len() as u64 / self.word_size() + 1
     }
 
     pub(crate) fn hint(&mut self, start: u64, end: u64, source: HintSource, flags: HintFlags) {

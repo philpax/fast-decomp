@@ -22,6 +22,7 @@ use fd_data::vtables::class_name;
 use fd_discover::Program;
 use fd_image::{Bytes, Image, SectionKind};
 use fd_ir::{Function, Op};
+use fd_x86::Mode;
 use iced_x86::{Decoder, DecoderOptions, Formatter, IntelFormatter};
 
 use crate::data::DataCtx;
@@ -29,19 +30,19 @@ use crate::names::{FuncName, Names};
 
 /// `name` unless it is reserved: then with `_` after it (`v1_`, `rdi_`), and, for a reserved
 /// prefix that a suffix does not change (`local_x`, `fd_init`), `x_` before it.
-pub(crate) fn unreserved(mut name: String) -> String {
-    if is_reserved(&name) {
+pub(crate) fn unreserved(mut name: String, mode: Mode) -> String {
+    if is_reserved(&name, mode) {
         name.push('_');
     }
-    if is_reserved(&name) {
+    if is_reserved(&name, mode) {
         name.insert_str(0, "x_");
     }
     name
 }
 
 /// A C identifier that is not reserved.
-pub(crate) fn usable(name: &str) -> bool {
-    is_identifier(name) && !is_reserved(name)
+pub(crate) fn usable(name: &str, mode: Mode) -> bool {
+    is_identifier(name) && !is_reserved(name, mode)
 }
 
 fn is_identifier(name: &str) -> bool {
@@ -53,7 +54,7 @@ fn is_identifier(name: &str) -> bool {
 /// Whether `name` (an identifier) could be read as something the emitter or the prelude
 /// defines: a keyword or type, a local, input or frame object name, an address form, a marker,
 /// a helper.
-pub(crate) fn is_reserved(name: &str) -> bool {
+pub(crate) fn is_reserved(name: &str, mode: Mode) -> bool {
     const WORDS: &[&str] = &[
         // C17 keywords and what <stdbool.h>, <stdint.h> and the prelude add.
         "auto",
@@ -136,7 +137,9 @@ pub(crate) fn is_reserved(name: &str) -> bool {
         "__unreachable",
         "__regs",
         "__regs_t",
+        "__unpack_regs",
         "__tailcall",
+        "__tailcall_regs",
         "VCALL",
         "VTCALL",
         // The emitter's name of a method's first parameter.
@@ -196,10 +199,15 @@ pub(crate) fn is_reserved(name: &str) -> bool {
     let decimal = |b: u8| b.is_ascii_digit();
     let hex = |b: u8| b.is_ascii_hexdigit();
     // The words and register names, sorted once: this runs for every name of the image.
-    static EXACT: std::sync::OnceLock<Vec<&'static str>> = std::sync::OnceLock::new();
-    let exact = EXACT.get_or_init(|| {
+    static LONG: std::sync::OnceLock<Vec<&'static str>> = std::sync::OnceLock::new();
+    static IA32: std::sync::OnceLock<Vec<&'static str>> = std::sync::OnceLock::new();
+    let exact = match mode {
+        Mode::Long => &LONG,
+        Mode::Ia32 => &IA32,
+    };
+    let exact = exact.get_or_init(|| {
         let mut all: Vec<&'static str> = WORDS.to_vec();
-        all.extend(fd_x86::ISA.regs.iter().map(|reg| reg.name));
+        all.extend(mode.isa().regs.iter().map(|reg| reg.name).filter(|name| !name.is_empty()));
         all.sort_unstable();
         all
     });
@@ -233,6 +241,7 @@ impl Mnemonics {
     pub(crate) fn fill(&mut self, func: &Function, image: &Image) {
         self.text.clear();
         self.sites.clear();
+        let Some(bitness) = image.arch().x86_bitness() else { return };
         let mut instruction = iced_x86::Instruction::default();
         for block in func.blocks() {
             for inst in func.block_insts(block) {
@@ -247,7 +256,7 @@ impl Mnemonics {
                         None => continue,
                     },
                 };
-                let mut decoder = Decoder::with_ip(64, bytes, va.0, DecoderOptions::NONE);
+                let mut decoder = Decoder::with_ip(bitness, bytes, va.0, DecoderOptions::NONE);
                 if !decoder.can_decode() {
                     continue;
                 }
@@ -338,9 +347,23 @@ pub(crate) struct EmitNames<'a> {
     pub uses: &'a [fd_data::Use],
     /// The class layouts' vtable types (CLASSES.md part 2).
     pub class_types: &'a crate::classtypes::ClassTypes,
+    pub conventions: &'a crate::conventions::Conventions,
+    pub imports: &'a crate::resolver::ImportSpecs,
 }
 
 impl fd_emit::Names for EmitNames<'_> {
+    fn function_convention(&self) -> Option<fd_emit::ConventionLabel> {
+        self.conventions.signature
+    }
+
+    fn call_convention(&self, site: Va, target: Va) -> Option<fd_emit::ConventionLabel> {
+        self.conventions.call(site, target)
+    }
+
+    fn call_normal_return_sp_known(&self, site: Va, target: Va) -> bool {
+        self.imports.pe32_stack_probe_continuation(self.image, self.program, site, target).is_some()
+    }
+
     fn function_name(&self, va: Va) -> Option<&str> {
         let id = self.program.function_at(va)?;
         if let FuncName::Sub(_) = self.names.function(id) {
@@ -487,11 +510,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn ia32_reserves_its_own_register_names() {
+        assert!(usable("eax", Mode::Long));
+        assert!(!usable("eax", Mode::Ia32));
+        assert!(usable("rax", Mode::Ia32));
+        assert!(!usable("rax", Mode::Long));
+    }
+
+    #[test]
     fn identifiers_and_reserved_names() {
         for name in
             ["main", "_ZN4core3fmt5write17h", "__libc_start_main", "sqlite3_open", "value", "subtract"]
         {
-            assert!(usable(name), "{name}");
+            assert!(usable(name, Mode::Long), "{name}");
         }
         for name in [
             "foo.cold",
@@ -519,14 +550,14 @@ mod tests {
             "v_add32x4",
             "f64_to_i32_trunc",
         ] {
-            assert!(!usable(name), "{name}");
+            assert!(!usable(name, Mode::Long), "{name}");
         }
-        assert_eq!(unreserved("v1".to_string()), "v1_");
-        assert_eq!(unreserved("local_counter".to_string()), "x_local_counter_");
-        assert_eq!(unreserved("main".to_string()), "main");
+        assert_eq!(unreserved("v1".to_string(), Mode::Long), "v1_");
+        assert_eq!(unreserved("local_counter".to_string(), Mode::Long), "x_local_counter_");
+        assert_eq!(unreserved("main".to_string(), Mode::Long), "main");
         // Not the emitter's forms: no digits, or not hex.
         for name in ["v", "a1b", "sub_main", "g_xyz", "shl", "shlx"] {
-            assert!(usable(name), "{name}");
+            assert!(usable(name, Mode::Long), "{name}");
         }
     }
 }

@@ -56,6 +56,9 @@ fn identifier(text: &str) -> bool {
 
 /// Every registration of the image's tables, by table then record (functions: the view's).
 pub fn find(view: &View<'_>) -> Vec<Registration> {
+    if view.arch() != fd_image::Arch::X86_64 {
+        return Vec::new();
+    }
     use rayon::prelude::*;
     let is_function = |va: u64| view.is_function(va);
     let constant = |va: u64| {

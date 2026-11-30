@@ -10,8 +10,8 @@
 //! [`MAX_NESTING`], array lengths and offsets below 2^32, constant expressions checked for
 //! overflow.
 
-use super::lex::{Loc, Tok, Token, lex};
-use super::{Origin, RecordId, Signature, Type, TypeId, TypeStore};
+use super::lex::{Loc, Tok, Token, lex, lex_into};
+use super::{Abi, CallingConvention, Origin, RecordId, Scalar, Signature, Type, TypeId, TypeStore};
 
 /// Deepest nesting of declarators, records and expressions.
 pub const MAX_NESTING: u32 = 32;
@@ -37,6 +37,25 @@ type PResult<T> = Result<T, (Loc, String)>;
 
 /// A parameter list: (name, type) in order.
 type Params = Vec<(Option<String>, TypeId)>;
+
+type ConventionMarker = Option<(CallingConvention, Loc)>;
+
+fn calling_convention(word: &str) -> Option<CallingConvention> {
+    use CallingConvention::*;
+    [Cdecl, Stdcall, Thiscall, Fastcall].into_iter().find(|c| c.keyword() == word)
+}
+
+fn capture_convention(capture: Option<&mut ConventionMarker>, word: &str, loc: Loc) -> PResult<()> {
+    if let Some(capture) = capture
+        && let Some(convention) = calling_convention(word)
+    {
+        if capture.is_some() {
+            return Err((loc, "a function prototype may name only one calling convention".to_string()));
+        }
+        *capture = Some((convention, loc));
+    }
+    Ok(())
+}
 
 /// Words that are no type and no name: storage classes, qualifiers, calling conventions.
 const IGNORED_WORDS: &[&str] = &[
@@ -102,6 +121,47 @@ struct Attributes {
     flags: bool,
 }
 
+const WIN32_DEFAULT_PACK: u32 = 8;
+
+enum PackDirective {
+    Set(u32),
+    Push(Option<u32>),
+    Pop,
+}
+
+fn pack_directive(text: &str) -> Option<Result<PackDirective, &'static str>> {
+    use Tok::{Ident, Int, Punct};
+    let mut tokens = Vec::new();
+    let lexed = lex_into(text.strip_prefix('#')?, &mut tokens);
+    let [pragma, pack, tail @ ..] = tokens.as_slice() else { return None };
+    if pragma.tok != Ident("pragma") || pack.tok != Ident("pack") {
+        return None;
+    }
+    let unsupported = Err(
+        "unsupported #pragma pack: use pack(), pack(n), pack(push), pack(push, n), or pack(pop), with n = 1, 2, 4, 8, or 16",
+    );
+    let [Token { tok: Punct("("), .. }, args @ .., Token { tok: Punct(")"), .. }] = tail else {
+        return Some(unsupported);
+    };
+    if lexed.is_err() {
+        return Some(unsupported);
+    }
+    Some(match args {
+        [] => Ok(PackDirective::Set(WIN32_DEFAULT_PACK)),
+        [Token { tok: Int(n @ (1 | 2 | 4 | 8 | 16)), .. }] => Ok(PackDirective::Set(*n as u32)),
+        [Token { tok: Ident("push"), .. }] => Ok(PackDirective::Push(None)),
+        [
+            Token { tok: Ident("push"), .. },
+            Token { tok: Punct(","), .. },
+            Token { tok: Int(n @ (1 | 2 | 4 | 8 | 16)), .. },
+        ] => Ok(PackDirective::Push(Some(*n as u32))),
+        [Token { tok: Ident("pop"), .. }] => Ok(PackDirective::Pop),
+        _ => unsupported,
+    })
+}
+
+const MISPLACED_PACK: &str = "#pragma pack is supported only between top-level declarations";
+
 pub(crate) struct Parser<'a> {
     toks: &'a [Token<'a>],
     at: usize,
@@ -109,12 +169,14 @@ pub(crate) struct Parser<'a> {
     pub(crate) problems: Vec<CProblem>,
     depth: u32,
     end: Loc,
+    pack: Option<u32>,
+    pack_stack: Vec<u32>,
 }
 
 impl<'a> Parser<'a> {
     fn new(toks: &'a [Token<'a>], store: &'a mut TypeStore) -> Parser<'a> {
         let end = toks.last().map_or(Loc { line: 1, column: 1 }, |t| t.loc);
-        Parser { toks, at: 0, store, problems: Vec::new(), depth: 0, end }
+        Parser { toks, at: 0, store, problems: Vec::new(), depth: 0, end, pack: None, pack_stack: Vec::new() }
     }
 
     fn loc(&self) -> Loc {
@@ -191,9 +253,15 @@ impl<'a> Parser<'a> {
         self.problems.push(CProblem { level, loc, message: message.into() });
     }
 
+    fn at_pack_directive(&self) -> bool {
+        self.pack.is_some()
+            && matches!(self.peek(), Some(Tok::Directive(text)) if pack_directive(text).is_some())
+    }
+
     /// Skips to the end of the declaration that failed: past the next `;` outside braces (or a
-    /// `}` that closes the braces the declaration opened, then its `;`).
-    fn recover(&mut self) {
+    /// `}` that closes the braces the declaration opened, then its `;`). Do not retry a pack
+    /// directive that broke the declaration as though it had appeared at top level.
+    fn recover(&mut self, misplaced_pack: bool) {
         let mut depth = 0i32;
         while let Some(tok) = self.peek() {
             match tok {
@@ -210,7 +278,7 @@ impl<'a> Parser<'a> {
                     self.at += 1;
                     return;
                 }
-                Tok::Directive(_) if depth <= 0 => return,
+                Tok::Directive(_) if depth <= 0 && !misplaced_pack => return,
                 _ => {}
             }
             self.at += 1;
@@ -220,11 +288,27 @@ impl<'a> Parser<'a> {
     // ---- top level ----
 
     fn file(&mut self) {
+        self.pack = (self.store.abi == Abi::Win32).then_some(WIN32_DEFAULT_PACK);
         while let Some(tok) = self.peek().cloned() {
             if let Tok::Directive(text) = tok {
                 let loc = self.loc();
                 self.at += 1;
-                if !(text.starts_with("#pragma once")
+                if let Some(current) = self.pack
+                    && let Some(directive) = pack_directive(text)
+                {
+                    match directive {
+                        Ok(PackDirective::Set(n)) => self.pack = Some(n),
+                        Ok(PackDirective::Push(n)) => {
+                            self.pack_stack.push(current);
+                            self.pack = Some(n.unwrap_or(current));
+                        }
+                        Ok(PackDirective::Pop) => match self.pack_stack.pop() {
+                            Some(saved) => self.pack = Some(saved),
+                            None => self.problem(Level::Error, loc, "#pragma pack(pop) has no matching push"),
+                        },
+                        Err(message) => self.problem(Level::Error, loc, message),
+                    }
+                } else if !(text.starts_with("#pragma once")
                     || text.starts_with("#ifndef")
                     || text.starts_with("#endif")
                     || text.starts_with("#define") && text.split_whitespace().count() == 2)
@@ -243,10 +327,11 @@ impl<'a> Parser<'a> {
             self.depth = 0;
             let start = self.at;
             if let Err((loc, message)) = self.declaration() {
-                self.problem(Level::Error, loc, message);
+                let misplaced_pack = self.loc() == loc && self.at_pack_directive();
+                self.problem(Level::Error, loc, if misplaced_pack { MISPLACED_PACK.into() } else { message });
                 // Skip the whole declaration, counting its braces from its start.
                 self.at = start;
-                self.recover();
+                self.recover(misplaced_pack);
                 if self.at == start {
                     self.at += 1;
                 }
@@ -338,6 +423,9 @@ impl<'a> Parser<'a> {
                 while depth > 0 {
                     match self.peek() {
                         None => return Err((open, "this __attribute__ is not closed".to_string())),
+                        Some(Tok::Directive(_)) if self.at_pack_directive() => {
+                            return Err((self.loc(), MISPLACED_PACK.to_string()));
+                        }
                         Some(Tok::Punct("(")) => depth += 1,
                         Some(Tok::Punct(")")) => depth -= 1,
                         Some(Tok::Ident(w)) => match w.trim_matches('_') {
@@ -367,6 +455,9 @@ impl<'a> Parser<'a> {
                 while depth > 0 {
                     match self.peek() {
                         None => return Err((self.loc(), "unclosed parenthesis".to_string())),
+                        Some(Tok::Directive(_)) if self.at_pack_directive() => {
+                            return Err((self.loc(), MISPLACED_PACK.to_string()));
+                        }
                         Some(Tok::Punct("(")) => depth += 1,
                         Some(Tok::Punct(")")) => depth -= 1,
                         Some(Tok::Ident(w)) if *w == "align" => {
@@ -388,6 +479,14 @@ impl<'a> Parser<'a> {
 
     /// Declaration specifiers: the base type, `const`, `typedef`.
     fn specifiers(&mut self, allow_typedef: bool) -> PResult<Specifiers> {
+        self.specifiers_with_convention(allow_typedef, None)
+    }
+
+    fn specifiers_with_convention(
+        &mut self,
+        allow_typedef: bool,
+        mut capture: Option<&mut ConventionMarker>,
+    ) -> PResult<Specifiers> {
         let start = self.loc();
         let mut words: Vec<String> = Vec::new();
         let mut ty: Option<TypeId> = None;
@@ -407,6 +506,7 @@ impl<'a> Parser<'a> {
                 typedef = true;
                 self.at += 1;
             } else if IGNORED_WORDS.contains(&w) || w == "typename" {
+                capture_convention(capture.as_deref_mut(), w, self.loc())?;
                 self.at += 1;
             } else if BASE_WORDS.contains(&w) {
                 if ty.is_some() {
@@ -622,6 +722,7 @@ impl<'a> Parser<'a> {
             record.declared_size = size;
             record.packed = attrs.packed;
             record.aligned = attrs.aligned;
+            record.pack = self.pack;
         } else if size.is_some() {
             return Err((
                 self.loc(),
@@ -814,7 +915,29 @@ impl<'a> Parser<'a> {
 
     /// A declarator; `abstract_ok`: the name may be missing (a type name, a parameter).
     fn declarator(&mut self, abstract_ok: bool) -> PResult<Declarator> {
+        self.declarator_with_convention(abstract_ok, None)
+    }
+
+    fn declarator_with_convention(
+        &mut self,
+        abstract_ok: bool,
+        mut capture: Option<&mut ConventionMarker>,
+    ) -> PResult<Declarator> {
         self.enter()?;
+        // Within a parenthesized declarator, a keyword directly before the name can
+        // qualify the named function. A keyword before a grouped `*` is ambiguous here:
+        // the pointed-to function might be the return type rather than the named function.
+        if capture.is_some()
+            && let Some(&Tok::Ident(w)) = self.peek()
+            && calling_convention(w).is_some()
+        {
+            let loc = self.loc();
+            self.at += 1;
+            if self.is_punct("*") || self.is_punct("&") {
+                return Err((loc, format!("put `{w}` immediately before the name of the function")));
+            }
+            capture_convention(capture.as_deref_mut(), w, loc)?;
+        }
         // Pointers: each `*` records whether what it points to is const.
         let mut pointers = Vec::new();
         let mut pointee_const = None::<bool>;
@@ -822,10 +945,12 @@ impl<'a> Parser<'a> {
             self.at += 1;
             pointers.push(pointee_const.take().unwrap_or(false));
             let mut c = false;
-            while let Some(Tok::Ident(w)) = self.peek() {
-                if *w == "const" || *w == "__const" {
+            while let Some(&Tok::Ident(w)) = self.peek() {
+                if w == "const" || w == "__const" {
                     c = true;
-                } else if !IGNORED_WORDS.contains(w) {
+                } else if IGNORED_WORDS.contains(&w) {
+                    capture_convention(capture.as_deref_mut(), w, self.loc())?;
+                } else {
                     break;
                 }
                 self.at += 1;
@@ -837,16 +962,17 @@ impl<'a> Parser<'a> {
             && match self.peek_at(1) {
                 Some(Tok::Punct("*" | "&" | "(" | "[")) => true,
                 Some(Tok::Ident(w)) => {
-                    !(BASE_WORDS.contains(w)
-                        || matches!(*w, "struct" | "union" | "class" | "enum" | "const")
-                        || self.store.named(w).is_some()
-                        || IGNORED_WORDS.contains(w))
+                    (capture.is_some() && calling_convention(w).is_some())
+                        || !(BASE_WORDS.contains(w)
+                            || matches!(*w, "struct" | "union" | "class" | "enum" | "const")
+                            || self.store.named(w).is_some()
+                            || IGNORED_WORDS.contains(w))
                 }
                 _ => false,
             };
         let (name, inner) = if nested {
             self.at += 1;
-            let inner = self.declarator(abstract_ok)?;
+            let inner = self.declarator_with_convention(abstract_ok, capture)?;
             self.expect(")", "to close the declarator")?;
             (inner.name, inner.derives)
         } else {
@@ -1158,10 +1284,21 @@ pub fn parse_type(text: &str, store: &mut TypeStore) -> PResult<TypeId> {
 /// against `store`.
 pub fn parse_signature(text: &str, store: &mut TypeStore) -> PResult<Signature> {
     let tokens = lex(text)?;
+    let win32 = store.abi == Abi::Win32;
+    if store.abi.pointer_size() == 4 {
+        for token in &tokens {
+            if let Tok::Ident(name @ ("__fastcall" | "__thiscall" | "__vectorcall")) = token.tok
+                && (!win32 || name == "__vectorcall")
+            {
+                return Err((token.loc, format!("the IA-32 `{name}` argument convention is not supported")));
+            }
+        }
+    }
+    let mut marker = None;
     let mut parser = Parser::new(&tokens, store);
-    let spec = parser.specifiers(false)?;
+    let spec = parser.specifiers_with_convention(false, win32.then_some(&mut marker))?;
     let start = parser.loc();
-    let decl = parser.declarator(false)?;
+    let decl = parser.declarator_with_convention(false, win32.then_some(&mut marker))?;
     parser.eat_punct(";");
     if parser.peek().is_some() {
         return Err((parser.loc(), format!("unexpected text after the prototype{}", parser.found())));
@@ -1178,7 +1315,31 @@ pub fn parse_signature(text: &str, store: &mut TypeStore) -> PResult<Signature> 
     if matches!(parser.store.get(parser.store.strip(ret)), Type::Array { .. } | Type::Function { .. }) {
         return Err((start, "a function cannot return an array or a function".to_string()));
     }
-    Ok(Signature { name, ret, params, variadic })
+    if win32 {
+        // Register conventions nested in a type are not supported. In particular a
+        // callback's keyword must never be treated as the signature's convention.
+        for token in &tokens {
+            if let Tok::Ident(word @ ("__thiscall" | "__fastcall")) = token.tok
+                && marker.is_none_or(|(_, loc)| loc != token.loc)
+            {
+                return Err((token.loc, format!("`{word}` is supported only on the signature's function")));
+            }
+        }
+    }
+    if let Some((convention, loc)) = marker {
+        if variadic && matches!(convention, CallingConvention::Thiscall | CallingConvention::Fastcall) {
+            return Err((loc, format!("variadic `{}` signatures are not supported", convention.keyword())));
+        }
+        if convention == CallingConvention::Thiscall
+            && !params.first().is_some_and(|&(_, ty)| parser.store.scalar(ty) == Some(Scalar::Pointer))
+        {
+            return Err((
+                loc,
+                "`__thiscall` needs an explicit receiver pointer as its first parameter".into(),
+            ));
+        }
+    }
+    Ok(Signature { name, ret, params, variadic, convention: marker.map(|(convention, _)| convention) })
 }
 
 /// The record a field record (`{"field": {"struct": "Player", ...}}`) names, created when
@@ -1241,6 +1402,60 @@ mod tests {
     }
 
     #[test]
+    fn win32_signatures_preserve_explicit_conventions() {
+        use CallingConvention::*;
+        let mut store = TypeStore::new(Abi::Win32);
+        for (text, expected) in [
+            ("int f(int *p)", None),
+            ("__cdecl int f(int *p)", Some(Cdecl)),
+            ("int __stdcall f(int *p)", Some(Stdcall)),
+            ("int * __thiscall f(int *p)", Some(Thiscall)),
+            ("int (*__fastcall f(int *p))(float)", Some(Fastcall)),
+            ("int (__fastcall f)(int *p)", Some(Fastcall)),
+            ("int WINAPI f(int *p)", None),
+            ("int f(void __stdcall cb(int))", None),
+        ] {
+            let sig = parse_signature(text, &mut store).unwrap_or_else(|e| panic!("{text}: {e:?}"));
+            assert_eq!(sig.convention, expected, "{text}");
+            assert_eq!(sig.name, "f", "{text}");
+        }
+        assert!(parse_header("typedef void __thiscall Ignored(void *);", &mut store).is_empty());
+    }
+
+    #[test]
+    fn win32_signatures_reject_ambiguous_or_unsupported_register_conventions() {
+        let mut store = TypeStore::new(Abi::Win32);
+        for (text, expected) in [
+            ("int __thiscall f(void)", "explicit receiver pointer"),
+            ("int __thiscall f(int receiver)", "explicit receiver pointer"),
+            ("int __thiscall f(void *p, ...)", "variadic `__thiscall`"),
+            ("int __fastcall f(int n, ...)", "variadic `__fastcall`"),
+            ("int __vectorcall f(int x)", "`__vectorcall` argument convention"),
+            ("int __cdecl *__stdcall f(int x)", "only one calling convention"),
+            ("int f(void __fastcall cb(int))", "only on the signature's function"),
+            ("int (__fastcall *f(int))(void)", "immediately before the name"),
+        ] {
+            let error = parse_signature(text, &mut store).unwrap_err();
+            assert!(error.1.contains(expected), "{text}: {error:?}");
+        }
+    }
+
+    #[test]
+    fn signatures_on_other_abis_keep_legacy_keyword_handling() {
+        for abi in [Abi::SysV, Abi::Win64, Abi::SysV32] {
+            let mut store = TypeStore::new(abi);
+            let sig = parse_signature("int __stdcall f(int x)", &mut store).unwrap();
+            assert_eq!(sig.convention, None);
+            let fast = parse_signature("int __fastcall f(int x)", &mut store);
+            if abi == Abi::SysV32 {
+                assert!(fast.unwrap_err().1.contains("`__fastcall` argument convention"));
+            } else {
+                assert_eq!(fast.unwrap().convention, None);
+            }
+        }
+    }
+
+    #[test]
     fn signatures() {
         let (mut s, _) = store_of("struct Player { int32_t hp; };");
         let sig = parse_signature(
@@ -1280,6 +1495,66 @@ mod tests {
         assert!(parse_type("int x", &mut s).is_err());
         assert!(parse_type("long long long", &mut s).is_err());
         assert!(parse_type("unsigned float", &mut s).is_err());
+    }
+
+    #[test]
+    fn win32_pack_rejects_unsupported_forms_without_changing_state() {
+        let source = "\
+            #pragma pack(pop)\n\
+            #pragma pack(push,1)\n\
+            #pragma pack(push, label, 4)\n\
+            #pragma pack(pop, label)\n\
+            #pragma pack(pop, 8)\n\
+            #pragma pack(show)\n\
+            #pragma pack(3)\n\
+            #pragma pack(N)\n\
+            #pragma pack(1 << 2)\n\
+            #pragma pack(4) extra\n\
+            #pragma pack(4\n\
+            #pragma pack(4) #\n\
+            struct Bad {\n  #pragma pack(4)\n char tag; };\n\
+            typedef struct\n#pragma pack(4)\n Forward ForwardT;\n\
+            struct Attribute __attribute__((\n#pragma pack(4)\n)) { char tag; };\n\
+            struct Good { char tag; int value; };\n\
+            #pragma pack(pop)\n\
+            struct Restored { char tag; int value; };\n";
+        let mut store = TypeStore::new(Abi::Win32);
+        let problems = parse_header(source, &mut store);
+        assert_eq!(
+            problems.iter().map(|p| (p.loc.line, p.loc.column, p.level)).collect::<Vec<_>>(),
+            [1, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 14, 17, 20].map(|line| (
+                line,
+                if line == 14 { 3 } else { 1 },
+                Level::Error
+            )),
+            "{problems:?}"
+        );
+        assert!(problems[0].message.contains("no matching push"));
+        for p in &problems[1..11] {
+            assert!(p.message.contains("unsupported #pragma pack"), "{p:?}");
+        }
+        for p in &problems[11..] {
+            assert!(p.message.contains("between top-level declarations"), "{p:?}");
+        }
+        assert!(super::super::layout::finish(&mut store).is_empty());
+        for (name, offset) in [("Good", 1), ("Restored", 4)] {
+            assert_eq!(store.record(store.record_by_name(name).unwrap()).members[1].offset, offset);
+        }
+    }
+
+    #[test]
+    fn pack_stays_an_ignored_directive_on_other_abis() {
+        for (abi, offset) in [(Abi::Win64, 16), (Abi::SysV, 16), (Abi::SysV32, 4)] {
+            let mut store = TypeStore::new(abi);
+            let problems = parse_header(
+                "#pragma pack(1)\nstruct Legacy { char tag; __int128 value; };\n#pragma pack(pop)\n",
+                &mut store,
+            );
+            assert_eq!(problems.len(), 2, "{problems:?}");
+            assert!(problems.iter().all(|p| p.level == Level::Warning && p.message.contains("ignored")));
+            assert!(super::super::layout::finish(&mut store).is_empty());
+            assert_eq!(store.record(store.record_by_name("Legacy").unwrap()).members[1].offset, offset);
+        }
     }
 
     #[test]

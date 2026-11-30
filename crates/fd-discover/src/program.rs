@@ -29,8 +29,8 @@ pub enum Source {
     Export,
     /// A function symbol.
     Symbol,
-    /// An unwind or function-start record: PE `.pdata`, ELF `.eh_frame`, Mach-O function
-    /// starts, control-flow-guard tables, ifunc resolvers.
+    /// An unwind or function-start record: PE `.pdata` and PE32 C++ unwind transfers,
+    /// ELF `.eh_frame`, Mach-O function starts, control-flow-guard tables, ifunc resolvers.
     UnwindHint,
     /// An import stub the image declares (ELF PLT entry).
     ImportStub,
@@ -255,8 +255,9 @@ pub struct Program {
 pub enum Thunk {
     /// `jmp target`.
     Jump { target: Va },
-    /// `add rcx, delta; jmp target` (or `sub`, `lea rcx, [rcx + delta]`): the adjustor thunk
-    /// of a virtual function reached through a base class that is not at offset 0.
+    /// `add` or `sub` of an immediate to RCX (x86-64) or ECX (Win32), or `lea rcx, [rcx + delta]`,
+    /// followed by `jmp target`. The instruction delta does not establish a calling convention
+    /// or an RTTI base offset.
     ThisAdjust { target: Va, delta: i32 },
     /// `mov rax, [rcx]; jmp [rax + offset]`: calls the virtual function in slot `offset / 8`
     /// of the object's vtable (MSVC's `vcall` thunk, the target of a pointer to a virtual
@@ -323,7 +324,8 @@ impl Program {
     }
 
     /// The import (index into `Image::imports()`) that the call or jump instruction at `site`
-    /// goes to: through an import slot (`call [rip+slot]`), or directly to an import stub.
+    /// goes to: through an import slot, through a register proven to hold its loaded value,
+    /// or directly to an import stub.
     pub fn import_at(&self, site: Va) -> Option<u32> {
         let rva = u32::try_from(site.0.checked_sub(self.image_base)?).ok()?;
         let at = self.site_index.find(rva)?;

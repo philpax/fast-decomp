@@ -146,6 +146,17 @@ fn type_rules() {
 }
 
 #[test]
+fn x87addm32_requires_ordered_binary80_and_binary32_operands() {
+    let body = |a, b| {
+        reg(&format!(
+            "b0:\n  v0:80 = const 0\n  v1:32 = const 0\n  v2:17 = const 0x037f\n  v3:128 = x87addm32 {a}, {b}, v2\n  trap.ud\n"
+        ))
+    };
+    assert_eq!(body("v0", "v1"), []);
+    assert_eq!(body("v1", "v0"), [Rule::OperandType]);
+}
+
+#[test]
 fn lane_rules() {
     let prologue = "b0:\n  v0:64 = getreg r0\n  v1:32 = trunc v0\n  v3:128 = getreg v0\n";
     let one = |line: &str| reg(&format!("{prologue}  {line}\n  trap.ud\n"));
@@ -540,4 +551,40 @@ fn clobber_rules() {
     // Other reasons carry no register.
     func.replace(undef, InstData::nullary(Op::Undef, Sub::kind_only(UndefReason::Value as u8), Ty::I64, 1));
     assert_eq!(rules_of(&func), [Rule::BadAux]);
+}
+
+#[test]
+fn storecheckedif_requires_an_address_i32_value_i1_predicate_and_no_result() {
+    let body = "b0:
+  v0:64 = const 0
+  v1:32 = const 1
+  v2:1 = const 0
+  storecheckedif v0, v1, v2
+  return []
+";
+    assert!(ssa(body).is_empty());
+    for (from, to) in [("v0:64", "v0:32"), ("v1:32", "v1:16"), ("v2:1 ", "v2:8 ")] {
+        assert_eq!(ssa(&body.replace(from, to)), [Rule::OperandType]);
+    }
+    let mut func = parsed(body, "ssa");
+    let inst = func.block_insts(func.entry()).find(|&i| func.op(i) == Op::StoreCheckedIf).unwrap();
+    let &[addr, value, commit] = func.args(inst) else { panic!("expected three operands") };
+    func.replace(inst, InstData::ternary(Op::StoreCheckedIf, Sub::NONE, Ty::I32, addr, value, commit));
+    assert_eq!(rules_of(&func), [Rule::BadResultType]);
+}
+
+#[test]
+fn x87storem32_requires_an_80_bit_payload_i16_control_i1_empty_and_i64_result() {
+    let body = "b0:
+  v0:80 = const 0
+  v1:16 = const 0x37f
+  v2:1 = const 0
+  v3:64 = x87storem32 v0, v1, v2
+  return []
+";
+    assert!(ssa(body).is_empty());
+    for (from, to) in [("v0:80", "v0:64"), ("v1:16", "v1:32"), ("v2:1 ", "v2:8 ")] {
+        assert_eq!(ssa(&body.replace(from, to)), [Rule::OperandType]);
+    }
+    assert_eq!(ssa(&body.replace("v3:64", "v3:32")), [Rule::BadResultType]);
 }

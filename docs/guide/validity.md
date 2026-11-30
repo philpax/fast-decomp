@@ -83,6 +83,10 @@ and records what it does (stores, calls with their arguments, the return).
 | Likely facts | the computations the text prints are those it prints with the likely facts taken back (a likely `void` returning its candidate registers, a guessed argument list showing every argument register), up to leftovers and lone second outputs | **every run**, on the text just printed: a failing decision is taken back and the function printed again (state `likely-withdrawn`); the reference check also under `selfcheck`, `--verify` |
 | The printer | generated functions printed as C, compiled with gcc against `fd_prelude.h` and run against the IR on random inputs: integer, float and 128-bit lane operations, memory accesses; not the 256-bit AVX values (their helpers are not defined); and real functions with parameters on the stack (both ABIs), compiled and run against their source | test suite only (`fd-emit`'s `tests/compile.rs`, `fd-pipeline`'s `tests/stack_params.rs`) |
 
+For IA-32, `cargo test --locked -p fd-x86 --test ia32_native` uses the same CPU comparison
+in Linux compatibility mode. It covers a bounded scalar subset and focused address, stack, and
+control-flow cases. The exhaustive instruction sweep is for x86-64.
+
 `fast-decomp selfcheck BIN` runs the per-function checks (verifier, simplification, stack
 analysis, summaries, region tree, statement tree) on every function of a binary (`--sample N`
 for a deterministic sample) and prints `PASS` or the failing functions; the lifter-against-CPU

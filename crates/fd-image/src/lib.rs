@@ -19,6 +19,7 @@ mod macho;
 mod macho_fixups;
 mod map;
 mod msvc_eh;
+mod msvc_eh32;
 mod pe;
 mod read;
 mod toolchain;

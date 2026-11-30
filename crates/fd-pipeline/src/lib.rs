@@ -10,6 +10,7 @@ mod classflow;
 mod classtypes;
 mod cnames;
 mod context;
+mod conventions;
 mod data;
 mod debuginfo;
 mod demand;
@@ -36,6 +37,7 @@ mod text;
 mod typedecl;
 mod vcalls;
 mod worker;
+mod x87_returns;
 
 #[cfg(test)]
 mod tests;
@@ -50,8 +52,8 @@ pub use classes::{
 };
 pub use classflow::{FlowStats, Untyped};
 pub use data::{
-    XrefQuery, quoted, target_name, write_files as write_data_files, write_globals_tsv, write_string_rows,
-    write_strings, write_vtables, write_xref_report,
+    XrefQuery, quoted, target_name, write_files as write_data_files, write_globals_tsv, write_pe32_vtables,
+    write_string_rows, write_strings, write_vtables, write_xref_report,
 };
 pub use describe::{decompile_json, write_decompile_fields};
 pub use fixpoint::{FixpointStats, RecursionStats};

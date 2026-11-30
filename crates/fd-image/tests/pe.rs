@@ -363,6 +363,31 @@ fn unwind_chain_loops_end() {
 }
 
 #[test]
+fn pe32_load_config_security_cookie_requires_both_sizes_and_file_backing() {
+    let cookie = synth::PE32_BASE + 0x3000;
+    for (directory_size, config_size, backed_size, pointer, expected) in [
+        (0x40, 0x48, 0x40, cookie, Some(u64::from(cookie))),
+        (0x3f, 0x48, 0x40, cookie, None),
+        (0x40, 0x3f, 0x40, cookie, None),
+        (0x40, 0x48, 0x3f, cookie, None),
+        (0x40, 0x48, 0x40, 0, None),
+        (0x40, 0x48, 0x40, synth::PE32_BASE + 0x1000, None),
+        (0x40, 0x48, 0x40, synth::PE32_BASE + 0x4000, None),
+    ] {
+        let mut config = synth::Bytes::new();
+        config.u32(config_size).pad_to(0x3c).u32(pointer);
+        let mut config = PeSection::new(".rdata", 0x2000, SCN_RDATA, config.0);
+        config.raw_size = Some(backed_size);
+        let mut pe = Pe::new32(vec![text(), config, PeSection::new(".data", 0x3000, SCN_DATA, vec![0; 4])]);
+        pe.dirs[10] = (0x2000, directory_size);
+        let image = parse(&pe);
+        assert_eq!(image.security_cookie(), expected);
+        assert_eq!(image.guard_slots(), [None, None]);
+        assert!(image.function_hints().is_empty());
+    }
+}
+
+#[test]
 fn control_flow_guard_table_and_security_cookie() {
     let mut r = synth::Bytes::new();
     r.u32(0x100).pad_to(0x58).u64(BASE + 0x6000);
@@ -625,8 +650,10 @@ fn unsupported_and_malformed_files_are_named() {
         Err(LoadError::Unsupported { found }) => found,
         other => panic!("expected Unsupported, got {other:?}"),
     };
-    let pe32 = Pe { machine: 0x14c, optional_magic: 0x10b, sections: vec![text()], ..Pe::default() };
-    assert_eq!(unsupported(pe32.build()), "PE32 (32-bit) image for x86");
+    let pe32_amd64 = Pe { machine: 0x8664, ..Pe::new32(vec![text()]) };
+    assert_eq!(unsupported(pe32_amd64.build()), "PE32 (32-bit) image for x86-64");
+    let pe64_i386 = Pe { machine: 0x14c, ..Pe::new(vec![text()]) };
+    assert_eq!(unsupported(pe64_i386.build()), "PE32+ image for x86");
     let arm = Pe { machine: 0xaa64, sections: vec![text()], ..Pe::default() };
     assert_eq!(unsupported(arm.build()), "PE32+ image for ARM64");
     let mut dos = vec![0u8; 0x80];
@@ -646,7 +673,7 @@ fn unsupported_and_malformed_files_are_named() {
     assert_eq!(malformed(&bad_magic), "unknown optional header magic");
     // The error message says what is supported.
     let message = Image::parse(arm.build()).unwrap_err().to_string();
-    assert!(message.contains("ARM64") && message.contains("PE32+ x86-64"), "{message}");
+    assert!(message.contains("ARM64") && message.contains("PE and ELF x86/x86-64"), "{message}");
 }
 
 #[test]
@@ -781,4 +808,96 @@ fn msvc_exception_handler_data_names_the_funclets() {
     let image = build(true);
     assert!(image.exception_handlers().iter().all(|h| h.va != BASE + 0x1f00));
     assert!(image.funclets().iter().all(|f| f.parent != BASE + 0x1000));
+}
+
+#[test]
+fn pe32_thunks_highlow_tls_and_raw_pointer_width() {
+    let pe = synth::pe32_imports_tls_relocs();
+    let image = parse(&pe);
+    let base = u64::from(synth::PE32_BASE);
+    let va = |rva| base + rva;
+    assert_eq!(image.warnings(), []);
+    assert_eq!((image.format(), image.arch(), image.abi()), (Format::Pe, Arch::X86, Abi::Win32));
+    assert_eq!((image.arch().x86_bitness(), image.pointer_size()), (Some(32), 4));
+    assert_eq!(image.image_base(), base);
+    let imports: Vec<_> = image.imports().map(|i| (i.library, i.name, i.ordinal, i.slot, i.delay)).collect();
+    assert_eq!(
+        imports,
+        [
+            ("KERNEL32.dll", "CreateFileW", None, va(0x2090), false),
+            ("KERNEL32.dll", "", Some(16), va(0x2094), false),
+            ("USER32.dll", "MessageBoxA", None, va(0x20b0), true),
+            ("USER32.dll", "", Some(32), va(0x20b4), true),
+        ]
+    );
+    for (_, _, _, slot, _) in imports {
+        assert_eq!(image.read_pointer(slot), None);
+    }
+    assert_eq!(image.pointer_slot(va(0x20b0)), Some(va(0x1010)), "import takes precedence over HIGHLOW");
+    assert_eq!(image.pointer_slot(va(0x20e0)), Some(va(0x1030)));
+    assert_eq!(image.pointer_slot(va(0x20e4)), Some(va(0x1040)));
+    assert_eq!(image.read_pointer(va(0x2100)), Some(0x1122_3344));
+    assert_eq!(image.read_u64(va(0x2100)), Some(0x5566_7788_1122_3344));
+    let tls = image.tls().unwrap();
+    assert_eq!(
+        (tls.template_va, tls.template_size, tls.mem_size, tls.align, tls.index_va),
+        (va(0x2100), 4, 16, 4, Some(va(0x2108)))
+    );
+    assert_eq!(
+        image.entry_points().iter().map(|e| (e.va, e.kind)).collect::<Vec<_>>(),
+        [
+            (va(0x1000), EntryKind::Main),
+            (va(0x1030), EntryKind::TlsCallback),
+            (va(0x1040), EntryKind::TlsCallback),
+        ]
+    );
+
+    // The older delay-load directory encodes descriptor pointers and name thunks as VAs.
+    let mut old = pe.clone();
+    let mut rdata = synth::Bytes(std::mem::take(&mut old.sections[1].data));
+    rdata.put_u32(0x40, 0);
+    for (offset, rva) in [(0x44, 0x2210), (0x4c, 0x20b0), (0x50, 0x20a0), (0xa0, 0x2230)] {
+        rdata.put_u32(offset, va(rva) as u32);
+    }
+    old.sections[1].data = rdata.0;
+    let image = parse(&old);
+    assert_eq!(image.warnings(), []);
+    assert_eq!(image.import_by_slot(va(0x20b0)).map(|i| i.name), Some("MessageBoxA"));
+    assert_eq!(image.import_by_slot(va(0x20b4)).and_then(|i| i.ordinal), Some(32));
+}
+
+#[test]
+fn pe32_optional_headers_and_directories_are_bounded() {
+    let pe = synth::pe32_imports_tls_relocs();
+    let mut bytes = pe.build();
+    const OPTIONAL: usize = 0x58;
+    assert!(matches!(Image::parse(bytes[..OPTIONAL + 95].to_vec()), Err(LoadError::Malformed { .. })));
+    // Claim only the 96-byte fixed header. Old directory-looking bytes are not directory entries.
+    bytes[0x54..0x56].copy_from_slice(&96u16.to_le_bytes());
+    let image = Image::parse(bytes).unwrap();
+    assert!(warned(&image, Table::Headers));
+    assert_eq!((image.imports().len(), image.pointer_slots().len(), image.tls()), (0, 0, None));
+
+    let mut bad = pe.clone();
+    bad.dirs[1].1 = 19; // a readable descriptor lies beyond the directory's declared bounds
+    bad.dirs[3] = (0x1000, 12); // never interpret IA-32 as AMD64 .pdata
+    bad.dirs[5].1 = 12; // relocation block claims 16 bytes
+    bad.dirs[9].1 = 23; // would otherwise read into the padding that follows the directory
+    bad.dirs[10] = (0x20c0, 3); // the declared directory cannot even hold the structure size
+    bad.dirs[13].0 = 0x9000;
+    let image = parse(&bad);
+    for table in [Table::Imports, Table::Relocations, Table::Tls, Table::Unwind, Table::FunctionStarts] {
+        assert!(warned(&image, table), "missing {table:?} warning: {:?}", image.warnings());
+    }
+    assert_eq!(image.entry(), Some(u64::from(synth::PE32_BASE) + 0x1000));
+    assert!(image.function_hints().is_empty());
+    assert_eq!(image.imports().len(), 0);
+    assert!(image.pointer_slots().is_empty());
+    assert_eq!(image.tls(), None);
+
+    let mut bad_iat = pe;
+    bad_iat.sections[1].data[16..20].copy_from_slice(&0x9000u32.to_le_bytes());
+    let image = parse(&bad_iat);
+    assert!(warned(&image, Table::Imports));
+    assert!(image.imports().all(|i| i.delay));
 }

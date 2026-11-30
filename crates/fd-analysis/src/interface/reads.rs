@@ -16,6 +16,12 @@ pub(crate) const SEMANTIC: u8 = 2;
 pub(crate) const RESULT: u8 = 4;
 /// The value is passed as a `likely` argument (the prepared-prefix rule) and has no semantic use.
 pub(crate) const LIKELY: u8 = 8;
+/// The value reaches the primary result on IA-32, not just a forwarded high word.
+pub(crate) const PRIMARY_RESULT: u8 = 16;
+/// The value has positive evidence as a physical register input outside the ABI slots.
+pub(crate) const CUSTOM_INPUT: u8 = 32;
+/// An unlifted instruction's operands prove a use of an explicit load, not a register parameter.
+pub(crate) const OPAQUE_LOAD_USE: u8 = 64;
 
 /// The markings are bit-precise: each value carries the mask of its low 128 bits that matter (a
 /// wider value: all of them), so that `setne r9b` (an `insert` of one byte into the old `r9`)
@@ -157,6 +163,7 @@ impl Relevance {
             // presentation it matters through the uses of its results (`propagate`).
             Op::Intrinsic if bit != SOUND && pure_intrinsic(func, inst) => true,
             Op::Store
+            | Op::StoreCheckedIf
             | Op::Load
             | Op::Unknown
             | Op::Intrinsic
@@ -212,12 +219,28 @@ impl Relevance {
     /// where the operation says which operand bits a result bit depends on; then records the
     /// marking as `bit`.
     pub(crate) fn propagate(&mut self, func: &Function, cfg: &Cfg, bit: u8) {
+        self.propagate_with_load_sources(func, cfg, bit, |_| None);
+    }
+
+    pub(crate) fn propagate_with_load_sources(
+        &mut self,
+        func: &Function,
+        cfg: &Cfg,
+        bit: u8,
+        load_source: impl Fn(Inst) -> Option<Inst>,
+    ) {
         self.select(bit);
         while let Some(value) = self.work.pop() {
             // Only the value's own bits (a root demands "all").
             let mask = self.masks.get(value.index()).copied().unwrap_or(ALL) & low(func.ty(value).bits());
             let data = *func.inst(value);
             let op = data.op;
+            if op == Op::Load {
+                if let Some(source) = load_source(value) {
+                    self.demand(source, mask);
+                }
+                continue;
+            }
             if op == Op::Param {
                 // A `likely` argument that is a merge proves nothing about what reaches it on
                 // each path (leftovers in argument registers: `sqlite3MutexInit`).
@@ -310,6 +333,24 @@ impl Relevance {
             }
         }
         self.finish();
+    }
+
+    /// Transfer only the currently demanded loads to the custom-input marking, retaining their
+    /// bit masks. Other dependencies of the opaque instruction are not custom-input evidence.
+    pub(crate) fn seed_custom_from_opaque_loads(&mut self, func: &Function, cfg: &Cfg) {
+        self.propagate(func, cfg, OPAQUE_LOAD_USE);
+        self.current = CUSTOM_INPUT;
+        for (i, mask) in self.masks.iter_mut().enumerate() {
+            if *mask == 0 {
+                continue;
+            }
+            let inst = Inst::from_u32(i as u32);
+            if func.op(inst) == Op::Load {
+                self.work.push(inst);
+            } else {
+                *mask = 0;
+            }
+        }
     }
 
     /// The sound marking: a value is relevant when the function's effects or a register in
@@ -468,17 +509,17 @@ impl Relevance {
 /// callee summary's `read_widths`, or a parameter of a prototype the call was lifted with (an
 /// integer: at least 32 bits, compilers extend `bool`, `char` and `short` arguments to 32 bits
 /// and rely on it; a `double` or `float` in a vector register: its width); the register's width
-/// when nothing narrower is known (64 for a register that is no argument register). Sound in
+/// when nothing narrower is known. Sound in
 /// the way the lifter's read sets are.
 pub(crate) fn callee_read_bits(abi: &AbiDesc, callee: &Callee, reg: fd_ir::RegId) -> Option<u16> {
     let vector = abi.vec_args.contains(&reg);
-    let full = if vector { 128 } else { 64 };
+    let full = if vector { 128 } else { (abi.stack_slot_bytes * 8) as u16 };
     let bits = match callee {
         Callee::Summary(s, _) if s.known => s.read_bits(abi, reg),
         Callee::Opaque(s) => s.read_bits(abi, reg),
         Callee::Proto(p, _) if p.lifted => {
             p.params.iter().find(|q| q.loc == super::Loc::Reg(reg)).map_or(full, |q| match q.class {
-                super::ValueClass::Int if abi.int_args.contains(&reg) => q.bits.clamp(32, 64),
+                super::ValueClass::Int if abi.int_args.contains(&reg) => q.bits.clamp(32, full),
                 super::ValueClass::Float if vector && matches!(q.bits, 32 | 64) => q.bits,
                 _ => full,
             })

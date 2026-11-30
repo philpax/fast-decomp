@@ -14,16 +14,40 @@ pub enum Format {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Arch {
     X86_64,
+    X86,
     Aarch64,
 }
 
-/// Platform ABI family, which fixes the calling convention later stages assume.
+impl Arch {
+    /// Decoder mode for an x86 image, or `None` for another architecture.
+    pub const fn x86_bitness(self) -> Option<u32> {
+        match self {
+            Self::X86 => Some(32),
+            Self::X86_64 => Some(64),
+            Self::Aarch64 => None,
+        }
+    }
+
+    /// Machine pointer size in bytes.
+    pub const fn pointer_size(self) -> u64 {
+        match self {
+            Self::X86 => 4,
+            Self::X86_64 | Self::Aarch64 => 8,
+        }
+    }
+}
+
+/// Platform ABI family. Some families allow more than one function calling convention.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Abi {
     /// Microsoft x64 (PE).
     Win64,
     /// System V AMD64 (ELF: Linux and the other SysV systems).
     SysV,
+    /// Microsoft x86 (PE), with several possible function conventions.
+    Win32,
+    /// System V i386 (ELF).
+    SysV32,
     /// Apple arm64 (Mach-O).
     Darwin,
 }
@@ -335,6 +359,8 @@ pub enum HintSource {
     Symbol,
     /// ELF `R_X86_64_IRELATIVE` resolver.
     IfuncResolver,
+    /// PE32 MSVC C++ unwind action or the function it forwards to after setting up `this`.
+    Pe32CxxUnwind,
 }
 
 /// Properties of a [`FuncHint`].
@@ -482,6 +508,18 @@ pub struct Funclet {
     pub kind: FuncletKind,
 }
 
+/// A catch-all entry listed by an EBP-framed PE32 VC8 `__CxxFrameHandler3` registration.
+/// The target is metadata evidence, not a discovery seed or a control-flow edge.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Pe32CxxCatch {
+    /// Address of the `push ebp; mov ebp,esp` prologue that installs the registration.
+    pub parent: u64,
+    pub target: u64,
+    pub try_low: u32,
+    pub try_high: u32,
+    pub catch_high: u32,
+}
+
 /// Why a range inside an executable section is known to be data.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum DataKind {
@@ -606,10 +644,9 @@ impl fmt::Display for LoadError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             LoadError::Io(e) => write!(f, "cannot read the file: {e}"),
-            LoadError::Unsupported { found } => write!(
-                f,
-                "unsupported file: {found} (supported: PE32+ x86-64, ELF64 x86-64, Mach-O 64 arm64)"
-            ),
+            LoadError::Unsupported { found } => {
+                write!(f, "unsupported file: {found} (supported: PE and ELF x86/x86-64, Mach-O 64 arm64)")
+            }
             LoadError::Malformed { what, at } => write!(f, "malformed file: {what} (at offset {at:#x})"),
         }
     }

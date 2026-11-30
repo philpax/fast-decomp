@@ -12,16 +12,37 @@ use fd_ir::{
 };
 use fd_testkit::generate::{Generator, Instance, Scenario};
 use fd_testkit::iced_x86::{Code, FlowControl, Instruction, Mnemonic, OpKind};
-use fd_testkit::state::{Loc, flag};
+use fd_testkit::state::{Loc, X87State, flag};
 use fd_testkit::{CpuState, Fault, Layout, NativeRunner, Outcome, Signal, flags};
 use fd_x86::regs::{self, gpr, xmm, ymm_hi};
-use fd_x86::{CodeSlice, ISA, LiftOptions, LiftScratch, intrinsics, lift_with};
+use fd_x86::{CallResolver, CallSpec, CodeSlice, LiftOptions, LiftScratch, Mode, intrinsics, lift_mode};
 
 /// The System V convention with calls that clobber nothing, so that the registers after a lifted
 /// `call` are the registers at the call and can be compared with the CPU's, and without premise
 /// values (the CPU runs with any direction flag).
-pub fn transparent_abi() -> AbiDesc {
-    AbiDesc { call_clobbers: RegSet::EMPTY, entry_values: &[], ..fd_x86::SYSV }
+fn transparent_abi(mode: Mode) -> AbiDesc {
+    let abi = match mode {
+        Mode::Long => fd_x86::SYSV,
+        Mode::Ia32 => fd_x86::SYSV32,
+    };
+    AbiDesc { call_clobbers: RegSet::EMPTY, entry_values: &[], ..abi }
+}
+
+// A single-step call is compared at the callee entry. Account for the pushed return address in
+// run_model. The callee itself has not run, so it has not yet changed the stack.
+struct StepCall;
+impl CallResolver for StepCall {
+    fn resolve(&self, _: Va, _: Option<Va>, _: bool) -> Option<CallSpec<'_>> {
+        None
+    }
+
+    fn stack_cleanup(&self, _: Va, _: Option<Va>) -> Option<u16> {
+        Some(0)
+    }
+}
+
+fn register_count(mode: Mode) -> u32 {
+    if mode == Mode::Ia32 { 8 } else { 16 }
 }
 
 const FLAG_REGS: [(RegId, u64); 7] = [
@@ -40,10 +61,36 @@ fn fpr_value(st: &[u8; 10]) -> Value {
     Value::from_u128(Ty::bits_of(80), u128::from_le_bytes(bytes))
 }
 
+// The FXRSTOR image supplies occupancy and payload, not full tags. Reconstruct the classes for
+// ordinary x87 inputs; this cannot recover MMX tags or a class that disagrees with the payload.
+fn seed_x87_tag_word(x87: &X87State) -> u16 {
+    let mut word = 0;
+    for (i, st) in x87.st.iter().enumerate() {
+        let physical = (x87.top() + i) & 7;
+        let tag = if x87.ftw & (1 << physical) == 0 {
+            3 // empty
+        } else {
+            let significand = u64::from_le_bytes(st[..8].try_into().unwrap());
+            let exponent = u16::from_le_bytes([st[8], st[9]]) & 0x7fff;
+            match (exponent, significand) {
+                (0, 0) => 1,                                // zero (including -0)
+                (1..=0x7ffe, 0x8000_0000_0000_0000..) => 0, // valid finite normal
+                _ => 2,                                     // special
+            }
+        };
+        word |= tag << (2 * physical);
+    }
+    word
+}
+
+fn abridged_x87_tag_word(word: u16) -> u8 {
+    (0..8).fold(0, |ftw, i| ftw | (u8::from((word >> (2 * i)) & 3 != 3) << i))
+}
+
 /// The IR register state that corresponds to a CPU state.
-pub fn reg_state(state: &CpuState) -> RegState {
-    let mut regs = RegState::zeroed(&ISA);
-    for i in 0..16 {
+pub(crate) fn reg_state(mode: Mode, state: &CpuState) -> RegState {
+    let mut regs = RegState::zeroed(mode.isa());
+    for i in 0..register_count(mode) {
         regs.set_u64(gpr(i), state.gpr[i as usize]);
         regs.set(xmm(i), Value::from_u128(Ty::I128, state.xmm[i as usize]));
         regs.set(ymm_hi(i), Value::from_u128(Ty::I128, state.ymm_hi[i as usize]));
@@ -60,16 +107,17 @@ pub fn reg_state(state: &CpuState) -> RegState {
     }
     regs.set_u64(regs::FPCW, u64::from(state.x87.fcw));
     regs.set_u64(regs::FPSW, u64::from(state.x87.fsw));
-    regs.set_u64(regs::FPTW, u64::from(state.x87.ftw));
+    let tag_word = if mode == Mode::Ia32 { seed_x87_tag_word(&state.x87) } else { u16::from(state.x87.ftw) };
+    regs.set_u64(regs::FPTW, u64::from(tag_word));
     regs
 }
 
-/// The CPU state that corresponds to IR register values; what the IR does not model exactly
-/// (RIP, the x87 state) is taken from `template`.
-pub fn cpu_state(values: &[Value], template: &CpuState) -> CpuState {
+/// The CPU state that corresponds to IR register values. RIP and the long-mode x87 state come
+/// from `template`; IA-32 x87 outputs are projected onto the observable FXSAVE fields.
+fn cpu_state(mode: Mode, values: &[Value], template: &CpuState) -> CpuState {
     let mut state = template.clone();
     let get = |reg: RegId| values[reg.index()];
-    for i in 0..16 {
+    for i in 0..register_count(mode) {
         state.gpr[i as usize] = get(gpr(i)).low_u64();
         state.xmm[i as usize] = get(xmm(i)).low_u128();
         state.ymm_hi[i as usize] = get(ymm_hi(i)).low_u128();
@@ -80,6 +128,16 @@ pub fn cpu_state(values: &[Value], template: &CpuState) -> CpuState {
     state.mxcsr = get(regs::MXCSR).low_u64() as u32;
     state.fs_base = get(regs::FS_BASE).low_u64();
     state.gs_base = get(regs::GS_BASE).low_u64();
+    if mode == Mode::Ia32 {
+        state.x87.fcw = get(regs::FPCW).low_u64() as u16;
+        state.x87.fsw = get(regs::FPSW).low_u64() as u16;
+        state.x87.ftw = abridged_x87_tag_word(get(regs::FPTW).low_u64() as u16);
+        // A TOP change renames ST(i), even if no physical register changed.
+        let top = state.x87.top() as u32;
+        for (i, st) in state.x87.st.iter_mut().enumerate() {
+            get(regs::fpr(top + i as u32)).write_le_bytes(st);
+        }
+    }
     state
 }
 
@@ -221,6 +279,7 @@ pub struct V1 {
     oracle: NativeOracle,
     pub generator: Generator,
     pub seed: u64,
+    mode: Mode,
     page: Vec<u8>,
     builder: FuncGraphBuilder,
     graph: FuncGraph,
@@ -235,27 +294,41 @@ pub struct V1 {
 
 impl V1 {
     pub fn new(runner: NativeRunner, seed: u64) -> Self {
-        let layout = Layout::default();
+        Self::with_mode(runner, Mode::Long, Generator::new(Layout::default(), seed), seed)
+    }
+
+    pub fn with_mode(runner: NativeRunner, mode: Mode, generator: Generator, seed: u64) -> Self {
+        let layout = *generator.layout();
         V1 {
             runner,
             oracle: NativeOracle::new(layout),
-            generator: Generator::new(layout, seed),
+            generator,
             seed,
+            mode,
             page: vec![0xCC; layout.code_len as usize],
             builder: FuncGraphBuilder::new(),
             graph: FuncGraph::new(),
-            func: Function::new(&ISA),
+            func: Function::new(mode.isa()),
             scratch: LiftScratch::new(),
             interp: Interp::new(),
             trace: Trace::new(),
-            abi: transparent_abi(),
+            abi: transparent_abi(mode),
             memory: fd_ir::Memory::new(seed),
-            options: LiftOptions { all_flags: true, ..LiftOptions::default() },
+            options: LiftOptions {
+                all_flags: true,
+                resolver: (mode == Mode::Ia32).then_some(&StepCall as &dyn CallResolver),
+                ..LiftOptions::default()
+            },
         }
     }
 
     pub fn layout(&self) -> Layout {
         *self.generator.layout()
+    }
+
+    /// The unprojected value after `run_model`, for state not exposed by the V1 CPU image.
+    pub fn result_register(&self, reg: RegId) -> &Value {
+        &self.interp.regs()[reg.index()]
     }
 
     /// Describes the instruction at the layout's RIP as a function graph: one block for the
@@ -270,10 +343,13 @@ impl V1 {
         let b = &mut self.builder;
         b.begin(start);
         let mut traps: Vec<u64> = Vec::new();
-        let near = ins.op0_kind() == OpKind::NearBranch64;
+        let near =
+            matches!(ins.op0_kind(), OpKind::NearBranch64 | OpKind::NearBranch32 | OpKind::NearBranch16);
         let target = ins.near_branch_target();
-        let is_call =
-            ins.mnemonic() == Mnemonic::Call && matches!(ins.code(), Code::Call_rel32_64 | Code::Call_rm64);
+        let is_call = matches!(
+            ins.code(),
+            Code::Call_rel32_64 | Code::Call_rm64 | Code::Call_rel32_32 | Code::Call_rm32
+        );
         if ins.flow_control() == FlowControl::ConditionalBranch && near {
             if reachable(target) && !alternate {
                 let block = b.block(start, end, BlockEnd::CondJump);
@@ -285,7 +361,7 @@ impl V1 {
                 b.edge(block, EdgeKind::CondNotTaken, end);
                 traps.push(end.0);
             }
-        } else if matches!(ins.code(), Code::Jmp_rel8_64 | Code::Jmp_rel32_64) {
+        } else if ins.is_jmp_short_or_near() {
             if reachable(target) && !alternate {
                 let block = b.block(start, end, BlockEnd::Jump);
                 b.edge(block, EdgeKind::Jump, Va(target));
@@ -293,10 +369,10 @@ impl V1 {
             } else {
                 b.block(start, end, BlockEnd::TailCall { target: Some(Va(target)) });
             }
-        } else if ins.code() == Code::Jmp_rm64 {
+        } else if ins.is_jmp_near_indirect() {
             let kind = if alternate { BlockEnd::IndirectJump } else { BlockEnd::TailCall { target: None } };
             b.block(start, end, kind);
-        } else if matches!(ins.code(), Code::Retnq | Code::Retnq_imm16) {
+        } else if matches!(ins.code(), Code::Retnq | Code::Retnq_imm16 | Code::Retnd | Code::Retnd_imm16) {
             b.block(start, end, BlockEnd::Return);
         } else if matches!(
             ins.mnemonic(),
@@ -327,7 +403,7 @@ impl V1 {
         self.page[offset..offset + instance.bytes.len()].copy_from_slice(&instance.bytes);
         self.build_graph(&instance.instruction, alternate);
         let code = CodeSlice { base: Va(layout.code), bytes: &self.page };
-        lift_with(&self.graph, &code, &self.abi, &self.options, &mut self.func, &mut self.scratch);
+        lift_mode(self.mode, &self.graph, &code, &self.abi, &self.options, &mut self.func, &mut self.scratch);
         if let Err(violations) = fd_ir::verify(&self.func) {
             let list: Vec<String> = violations.iter().map(|v| v.to_string()).collect();
             panic!(
@@ -359,9 +435,17 @@ impl V1 {
         self.page[offset..offset + bytes.len()].copy_from_slice(bytes);
         let end = offset + bytes.len() + 1;
         let mut sweep = sweep::Sweep::new();
-        let count = sweep.build(layout.rip(), &self.page[offset..end], &mut self.graph).expect("a graph");
+        let count = sweep
+            .build_in_mode(
+                u32::from(self.mode.isa().ptr_bits),
+                layout.rip(),
+                &self.page[offset..end],
+                &mut self.graph,
+            )
+            .expect("a graph");
         let code = CodeSlice { base: Va(layout.code), bytes: &self.page };
-        fd_x86::lift(&self.graph, &code, &self.abi, &mut self.func, &mut self.scratch);
+        let options = LiftOptions { all_flags: false, ..self.options };
+        lift_mode(self.mode, &self.graph, &code, &self.abi, &options, &mut self.func, &mut self.scratch);
         if let Err(violations) = fd_ir::verify(&self.func) {
             let list: Vec<String> = violations.iter().map(|v| v.to_string()).collect();
             panic!(
@@ -378,17 +462,21 @@ impl V1 {
     pub fn run_model(&mut self, instance: &Instance, scenario: &Scenario) -> Result<Outcome, String> {
         let ins = &instance.instruction;
         let (start, end) = (ins.ip(), ins.next_ip());
-        let regs = reg_state(&scenario.state);
+        let regs = reg_state(self.mode, &scenario.state);
         self.memory.reset(self.seed);
         self.memory.record_accesses(false);
         for region in scenario.mem.regions() {
             self.memory.write(region.addr, &region.data);
         }
+        if self.mode == Mode::Ia32 {
+            let writable = scenario.mem.regions().iter().filter(|r| r.perm.writable());
+            self.memory.set_write_ranges(writable.map(|r| r.addr..r.end()));
+        }
         self.memory.record_accesses(true);
         self.interp.run(&self.func, &regs, &mut self.memory, &mut self.oracle, 100_000, &mut self.trace);
 
         let mut after = scenario.mem.clone();
-        let mut state = cpu_state(self.interp.regs(), &scenario.state);
+        let mut state = cpu_state(self.mode, self.interp.regs(), &scenario.state);
         // The first access outside the mapped regions (or a write to a read-only one) is where
         // the machine would have faulted.
         for access in self.memory.accesses() {
@@ -408,10 +496,16 @@ impl V1 {
                     let mut bytes = [0u8; 64];
                     let len = (value.bits() / 8) as usize;
                     value.write_le_bytes(&mut bytes[..len]);
-                    assert!(after.write(addr, &bytes[..len]));
+                    if !after.write(addr, &bytes[..len]) {
+                        // A single store may span adjacent writable regions. The access scan
+                        // above has already checked each byte.
+                        for (i, byte) in bytes[..len].iter().enumerate() {
+                            assert!(after.write(addr + i as u64, core::slice::from_ref(byte)));
+                        }
+                    }
                 }
                 EventKind::Call { target, .. } => call_target = Some(target),
-                EventKind::Intrinsic { .. } => {}
+                EventKind::Intrinsic { .. } | EventKind::WriteCheck { .. } => {}
                 ref other => end_kind = Some((event.va, *other)),
             }
         }
@@ -428,7 +522,18 @@ impl V1 {
             }
             EventKind::Return { .. } => {
                 // The IR does not read the return address (premise P4).
-                state.rip = scenario.mem.read_u64(scenario.state.gpr[4]).ok_or("return address unmapped")?;
+                let sp = scenario.state.gpr[4];
+                state.rip = if self.mode == Mode::Ia32 {
+                    let bytes: [u8; 4] = scenario
+                        .mem
+                        .read(sp, 4)
+                        .ok_or("return address unmapped")?
+                        .try_into()
+                        .expect("four bytes");
+                    u64::from(u32::from_le_bytes(bytes))
+                } else {
+                    scenario.mem.read_u64(sp).ok_or("return address unmapped")?
+                };
                 None
             }
             EventKind::Trap(TrapKind::Breakpoint) => {
@@ -437,14 +542,25 @@ impl V1 {
             }
             EventKind::Trap(TrapKind::InvalidOpcode) => Some(Signal::Ill),
             EventKind::Trap(TrapKind::DivideError) => Some(Signal::Fpe),
+            EventKind::Trap(TrapKind::X87FloatingPoint) => {
+                state.rip = va.0;
+                Some(Signal::Fpe)
+            }
             EventKind::Trap(TrapKind::Halt | TrapKind::Other) => Some(Signal::Segv),
+            EventKind::WriteFault { addr } => {
+                state.rip = va.0;
+                let fault = Fault { signal: Signal::Segv, code: 0, addr: Some(addr) };
+                return Ok(Outcome::Fault { fault, state, mem: scenario.mem.changes_to(&after) });
+            }
             other => return Err(format!("the run ended with {other:?}")),
         };
         if let Some(target) = call_target {
             // The IR models the transfer only: the CPU also pushes the return address.
             state.rip = target;
-            state.gpr[4] = state.gpr[4].wrapping_sub(8);
-            if !after.write(state.gpr[4], &end.to_le_bytes()) {
+            let bytes = usize::from(self.mode.isa().ptr_bits / 8);
+            let sp = state.gpr[4].wrapping_sub(bytes as u64);
+            state.gpr[4] = if self.mode == Mode::Ia32 { u64::from(sp as u32) } else { sp };
+            if !after.write(state.gpr[4], &end.to_le_bytes()[..bytes]) {
                 let fault = Fault { signal: Signal::Segv, code: 0, addr: Some(state.gpr[4]) };
                 return Ok(Outcome::Fault { fault, state: scenario.state.clone(), mem: Vec::new() });
             }
@@ -499,7 +615,7 @@ impl V1 {
                 (Outcome::Fault { fault, .. }, _)
                     if fault.signal == Signal::Segv && fault.addr.is_none() && !model_traps(&model) =>
                 {
-                    if !gp_fault_is_expected(&ins) {
+                    if self.mode == Mode::Ia32 || !gp_fault_is_expected(&ins) {
                         return Err(self.context(
                             instance,
                             variant,
@@ -536,7 +652,7 @@ impl V1 {
                         canonical_nans(model.state_mut(), bits);
                     }
                     let undefined = flags::undefined_after(&ins, &scenario.state);
-                    if let Some(diff) = native.mismatch(&model, undefined) {
+                    if let Some(diff) = self.mismatch(&mut native, &mut model, undefined) {
                         return Err(self.context(instance, variant, format!("CPU != model\n{diff}")));
                     }
                     if native.is_stepped() {
@@ -548,6 +664,22 @@ impl V1 {
             }
         }
         Ok(lifted)
+    }
+
+    pub fn mismatch(&self, cpu: &mut Outcome, model: &mut Outcome, ignore_flags: u64) -> Option<String> {
+        if self.mode == Mode::Ia32 {
+            // The ptrace interface represents compat-mode state with the host's 64-bit layout.
+            // The upper halves and the eight high-numbered registers are outside IA-32.
+            for state in [cpu.state_mut(), model.state_mut()] {
+                for reg in &mut state.gpr[..8] {
+                    *reg = u64::from(*reg as u32);
+                }
+                state.gpr[8..].fill(0);
+                state.xmm[8..].fill(0);
+                state.ymm_hi[8..].fill(0);
+            }
+        }
+        cpu.mismatch(model, ignore_flags)
     }
 
     fn context(&self, instance: &Instance, variant: u32, what: String) -> String {
@@ -578,7 +710,7 @@ impl V1 {
                     Op::SetReg => {
                         writes.insert(data.reg());
                     }
-                    Op::Store => may_store = true,
+                    Op::Store | Op::StoreCheckedIf => may_store = true,
                     _ => {}
                 }
             }

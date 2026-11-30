@@ -4,6 +4,7 @@
 use fd_ir::{Block, Cfg, Function, Inst, Op, RegId};
 
 use super::frame::AlignedBase;
+use crate::signed_const;
 
 /// The class of one value. `Top` is "not computed yet" (an edge argument along a back edge during the
 /// first sweep); the lattice is `Top > {None, Frame(..)} > Derived`.
@@ -144,9 +145,9 @@ impl Classifier {
         }
         let args = func.args(inst);
         let val = |i: usize| args.get(i).map_or(Val::None, |a| self.vals[a.index()]);
-        let konst = |i: usize| args.get(i).and_then(|&a| func.const_u64(a)).map(|c| c as i64);
+        let konst = |i: usize| args.get(i).and_then(|&a| signed_const(func, a));
         let offset = |base: u8, off: i64, delta: Option<i64>| match delta.and_then(|d| off.checked_add(d)) {
-            Some(off) if off.abs() <= MAX_OFFSET => Val::Frame { base, off },
+            Some(off) if (-MAX_OFFSET..=MAX_OFFSET).contains(&off) => Val::Frame { base, off },
             _ => Val::Derived,
         };
         let any_stack = args.iter().any(|a| self.vals[a.index()].is_stack());
@@ -172,7 +173,9 @@ impl Classifier {
             (Op::Add | Op::Sub, Val::Indexed { base, off, nonneg }, Val::None) if konst(1).is_some() => {
                 let delta = konst(1).map(|c| if data.op == Op::Sub { c.wrapping_neg() } else { c });
                 match delta.and_then(|d| off.checked_add(d)) {
-                    Some(off) if off.abs() <= MAX_OFFSET => Val::Indexed { base, off, nonneg },
+                    Some(off) if (-MAX_OFFSET..=MAX_OFFSET).contains(&off) => {
+                        Val::Indexed { base, off, nonneg }
+                    }
                     _ => Val::Derived,
                 }
             }
@@ -192,7 +195,7 @@ impl Classifier {
             }
             (Op::Add, Val::Below { base, off }, Val::None) => match konst(1).and_then(|c| off.checked_add(c))
             {
-                Some(off) if off.abs() <= MAX_OFFSET => Val::Below { base, off },
+                Some(off) if (-MAX_OFFSET..=MAX_OFFSET).contains(&off) => Val::Below { base, off },
                 _ => Val::Derived,
             },
             _ => Val::Derived,

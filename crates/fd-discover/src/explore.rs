@@ -498,7 +498,15 @@ impl<'c, 'a, I: Isa> Explorer<'c, 'a, I> {
                         .constant_slot()
                         .or_else(|| cursor.register_slot().filter(|&s| ctx.is_guard_slot(s)));
                     ip = next;
-                    if let Some(import) = slot.and_then(|slot| ctx.imports.by_slot(slot)) {
+                    let import = slot.and_then(|slot| ctx.imports.by_slot(slot)).or_else(|| {
+                        // The ELF loader proves the slot of a PIC PLT stub from DT_PLTGOT.
+                        // Only trust it for the stub's entry transfer (possibly after ENDBR32),
+                        // not for arbitrary code that jumps through an EBX-relative address.
+                        (ctx.image.arch() == fd_image::Arch::X86 && start == self.entry && last - start <= 4)
+                            .then(|| ctx.imports.by_stub(start))
+                            .flatten()
+                    });
+                    if let Some(import) = import {
                         if let Some(set) = ends_by_argument(cursor, ctx, import) {
                             self.argument_cuts.push((set, last, true));
                         }
@@ -931,7 +939,7 @@ impl<'c, 'a, I: Isa> Explorer<'c, 'a, I> {
         needs: u32,
     ) -> Option<JumpProof> {
         let image = self.ctx.image;
-        if image.format() != fd_image::Format::Pe {
+        if image.format() != fd_image::Format::Pe || image.arch() == fd_image::Arch::X86 {
             return None;
         }
         let base = image.image_base();
@@ -1065,6 +1073,8 @@ impl<'c, 'a, I: Isa> Explorer<'c, 'a, I> {
             let same = all_blocks
                 && matches!(&proof, JumpProof::Table(now) if now.table_va == table.table_va
                     && now.truncated == table.truncated
+                    && (self.ctx.image.arch() != fd_image::Arch::X86 || (now.entry == table.entry
+                        && self.ctx.space.rva(now.load_va) == Some(table.load_va)))
                     && now.targets.len() == len
                     && now.targets.iter().zip(&self.table_targets[start..start + len])
                         .all(|(&va, &rva)| self.ctx.space.code_rva(va) == Some(rva)));
@@ -1239,7 +1249,12 @@ impl<'c, 'a, I: Isa> Explorer<'c, 'a, I> {
                 continue;
             };
             let Some(bytes) = ctx.space.bytes_from(call.va) else { continue };
-            let call_end = call.va + I::cursor(bytes, ctx.space.va(call.va)).step().len;
+            let step = I::cursor(bytes, ctx.space.va(call.va)).step();
+            let call_end = call.va + step.len;
+            if ctx.image.arch() == fd_image::Arch::X86 && step.flow == Flow::Call(ctx.space.va(call_end)) {
+                // `call next` materializes an address, not a callee that might not return.
+                continue;
+            }
             let after = bytes.get((call_end - call.va) as usize..(block.end() - call.va) as usize);
             if !only_padding::<I>(after) || (expected == depth && after.is_none_or(<[u8]>::is_empty)) {
                 continue;

@@ -1,7 +1,7 @@
 //! What every exploration reads and none writes: the image, its code, and the facts the driver
 //! has established so far. The driver changes it only between parallel phases.
 
-use fd_image::{Abi, Image};
+use fd_image::{Abi, Arch, Bytes, Image};
 
 use crate::code::{AddrMap, AddrSet, Bits, CodeSpace};
 use crate::isa::{FUNCTION_ALIGN, Isa};
@@ -59,7 +59,11 @@ impl ImportIndex {
             }
             let library = (!import.library.is_empty()).then_some(import.library);
             flags.push(!import.name.is_empty() && noreturn(import.name, library));
-            by_argument.push(ByArgument::of(import.name, library));
+            by_argument.push(if image.arch() == Arch::X86 {
+                ByArgument::None // IA-32 Windows APIs pass these arguments on the stack.
+            } else {
+                ByArgument::of(import.name, library)
+            });
         }
         slots.sort_unstable();
         slots.dedup_by_key(|s| s.0);
@@ -77,6 +81,11 @@ impl ImportIndex {
     pub fn by_slot(&self, slot: u64) -> Option<u32> {
         let at = self.slots.binary_search_by_key(&slot, |s| s.0).ok()?;
         Some(self.slots[at].1)
+    }
+
+    pub fn by_stub(&self, rva: u32) -> Option<u32> {
+        let at = self.stubs.binary_search_by_key(&rva, |s| s.0).ok()?;
+        Some(self.stubs[at].1)
     }
 
     pub fn is_noreturn(&self, import: u32) -> bool {
@@ -219,11 +228,28 @@ impl<'a> Ctx<'a> {
     /// The code pointer stored at `slot`, when the slot is in non-writable memory and holds a
     /// pointer the loader knows about (or, in an image without relocations, any value).
     pub fn constant_pointer(&self, slot: u64) -> Option<u64> {
+        if self.image.arch() == Arch::X86 {
+            return constant_pointer32(self.image, slot);
+        }
         if self.image.mapping_at(slot)?.perm.writable() {
             return None;
         }
         if self.absolute { self.image.read_u64(slot) } else { self.image.pointer_slot(slot) }
     }
+}
+
+/// Reads a file-backed, non-writable IA-32 code pointer without crossing the address-space end.
+/// With relocations present the slot needs positive relocation evidence; imports and ifuncs
+/// are never a constant, even when their slots are also relocated.
+pub(crate) fn constant_pointer32(image: &Image, slot: u64) -> Option<u64> {
+    if slot.checked_add(4)? > 1 << 32
+        || image.mapping_at(slot)?.perm.writable()
+        || !matches!(image.bytes_at(slot, 4), Bytes::Mapped(_))
+        || (!image.pointer_slots().is_empty() && !image.is_pointer_slot(slot))
+    {
+        return None;
+    }
+    image.read_pointer(slot)
 }
 
 /// Sorts ranges and merges the ones that touch or overlap.

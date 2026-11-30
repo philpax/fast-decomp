@@ -210,6 +210,25 @@ impl<'f> Builder<'f> {
         fconvert FConvert; sitof SIToF; uitof UIToF;
     }
 
+    /// Converts the binary80 payload under FCW, or reports stack underflow when `empty` is set.
+    /// Result bits 0..31 are the binary32 encoding (zero if suppressed), bits 32..47 are the new
+    /// FSW bits (C1 and raised exception bits, including ES/B), and bit 48 enables the store.
+    pub fn x87_store_m32(&mut self, payload: Inst, control: Inst, empty: Inst) -> Inst {
+        self.emit(InstData::ternary(Op::X87StoreM32, Sub::NONE, Ty::I64, payload, control, empty))
+    }
+
+    /// Packages the pure FMUL m32 outputs and markers for precision/NaN uncertainty.
+    pub fn x87_mul_m32(&mut self, payload: Inst, source: Inst, control: Inst, empty: Inst) -> Inst {
+        let env = self.concat(empty, control);
+        self.emit(InstData::ternary(Op::X87MulM32, Sub::NONE, Ty::I128, payload, source, env))
+    }
+
+    /// Packages the pure FADD m32 outputs and markers for precision/NaN uncertainty.
+    pub fn x87_add_m32(&mut self, payload: Inst, source: Inst, control: Inst, empty: Inst) -> Inst {
+        let env = self.concat(empty, control);
+        self.emit(InstData::ternary(Op::X87AddM32, Sub::NONE, Ty::I128, payload, source, env))
+    }
+
     /// `a` zero-extended or truncated to `ty`, or `a` itself when it already has that type.
     pub fn zext_or_trunc(&mut self, ty: Ty, a: Inst) -> Inst {
         match self.func.ty(a).bits().cmp(&ty.bits()) {
@@ -346,6 +365,13 @@ impl<'f> Builder<'f> {
         self.emit(InstData::binary(Op::Store, Sub::NONE, Ty::VOID, addr, value, 0))
     }
 
+    /// Checks write permission on all four bytes, then stores `value` (I32) only if `commit`
+    /// (I1) is true. On denial execution stops before any byte or later effect changes.
+    #[inline]
+    pub fn store_checked_if(&mut self, addr: Inst, value: Inst, commit: Inst) -> Inst {
+        self.emit(InstData::ternary(Op::StoreCheckedIf, Sub::NONE, Ty::VOID, addr, value, commit))
+    }
+
     /// A call to `target`. `reads` is the snapshot register list. In register form `snapshot` is
     /// empty; in SSA form it holds one value per register of `reads`.
     pub fn call(&mut self, target: Inst, site: SiteData, reads: &[RegId], snapshot: &[Inst]) -> Inst {
@@ -438,7 +464,13 @@ impl<'f> Builder<'f> {
 
     /// Return. `reads` is the snapshot register list; `snapshot` their values in SSA form.
     pub fn ret(&mut self, reads: &[RegId], snapshot: &[Inst]) -> Inst {
-        let site = self.func.new_site(SiteData::exit(None), reads);
+        self.ret_with_pop(reads, snapshot, 0)
+    }
+
+    pub fn ret_with_pop(&mut self, reads: &[RegId], snapshot: &[Inst], pop: u16) -> Inst {
+        let mut site = SiteData::exit(None);
+        site.return_pop = pop;
+        let site = self.func.new_site(site, reads);
         let data = self.func.variadic(Op::Return, Sub::NONE, Ty::VOID, &[], snapshot, site.as_u32());
         self.emit(data)
     }

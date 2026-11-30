@@ -13,7 +13,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use fd_discover::{Options, discover};
-use fd_image::{HintSource, Image};
+use fd_image::{Abi, HintSource, Image};
 use iced_x86::{Code, Decoder, DecoderOptions, FlowControl, Instruction, Mnemonic, OpKind, Register};
 
 fn main() {
@@ -31,6 +31,10 @@ fn main() {
         std::process::exit(2)
     };
     let image = Image::open(&file).expect("image");
+    if image.abi() != Abi::Win64 {
+        eprintln!("pe_classify requires Win64 unwind and calling conventions");
+        std::process::exit(2);
+    }
     let library = fd_libdata::Library::for_abi(fd_libdata::Abi::Win64);
     let noreturn_import = |name: &str, lib: Option<&str>| library.is_noreturn(name, lib);
     let options = Options { noreturn_import: &noreturn_import, ..Options::default() };

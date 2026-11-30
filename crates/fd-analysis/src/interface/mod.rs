@@ -19,6 +19,7 @@ mod present;
 mod reads;
 
 pub use check::check_summary;
+pub(crate) use present::snapshot_value;
 
 use fd_core::Va;
 use fd_ir::{AbiDesc, Cfg, Function, Inst, IsaDesc, Op, RegClass, RegId, RegSet};
@@ -66,8 +67,12 @@ pub struct ParamShape {
     pub narrow: u16,
     /// Vector slots used as a `double`.
     pub double: u16,
-    /// Incoming stack argument slots of 8 bytes (positions after the register arguments).
+    /// Incoming stack argument slots of `AbiDesc::stack_slot_bytes` bytes (positions after the register arguments).
     pub stack_slots: u8,
+    /// The first IA-32 stack word is presented from a path-local read, not a complete stack list.
+    pub first_stack_witness: bool,
+    /// Proven IA-32 inputs outside the ABI slots. Bit indices are the IA-32 GPR ids.
+    pub custom_gprs: u8,
     /// Stack slots of the list (bit `k`: the slot `k` after the register positions) the function
     /// does not read: unused slots below a read one. A call passes nothing there unless it
     /// stores a value for it.
@@ -96,9 +101,12 @@ impl ParamShape {
         if k < ints { abi.int_args.get(k).copied() } else { abi.vec_args.get(k - ints).copied() }
     }
 
-    /// The registers of the present slots.
+    /// The registers of the present slots and the proven custom inputs.
     pub fn registers(&self, abi: &AbiDesc) -> RegSet {
         let mut regs = RegSet::EMPTY;
+        for reg in self.custom_registers() {
+            regs.insert(reg);
+        }
         for k in 0..16 {
             if self.present & (1 << k) != 0
                 && let Some(reg) = Self::slot_reg(abi, k)
@@ -107,6 +115,19 @@ impl ParamShape {
             }
         }
         regs
+    }
+
+    /// Physical inputs in register-id order, not source parameter order.
+    pub fn custom_registers(&self) -> impl Iterator<Item = RegId> + use<> {
+        let mut mask = self.custom_gprs;
+        core::iter::from_fn(move || {
+            if mask == 0 {
+                return None;
+            }
+            let reg = RegId(mask.trailing_zeros() as u16);
+            mask &= mask - 1;
+            Some(reg)
+        })
     }
 
     /// The slot of register `reg`, if it is an argument register.
@@ -137,8 +158,18 @@ impl ParamShape {
     }
 
     pub fn count(&self) -> u32 {
-        self.present.count_ones() + u32::from(self.stack_slots)
+        self.present.count_ones() + self.custom_gprs.count_ones() + u32::from(self.stack_slots)
     }
+}
+
+/// Whether a physical register input lies outside the ABI's positional arguments.
+pub fn is_custom_gpr(isa: &IsaDesc, abi: &AbiDesc, reg: RegId) -> bool {
+    isa.ptr_bits == 32
+        && isa.name == "x86"
+        && reg.index() < 8
+        && reg != abi.sp
+        && isa.reg(reg).is_some_and(|desc| desc.class == RegClass::Gpr)
+        && ParamShape::slot_of(abi, reg).is_none()
 }
 
 /// What the function returns, in compact form (for its callers' presentation).
@@ -157,8 +188,12 @@ pub enum ResultKind {
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct ResultShape {
     pub kind: ResultKind,
-    /// The result register (`Value`).
+    /// The primary result register (`Value`).
     pub reg: Option<RegId>,
+    /// The high word of an IA-32 register-pair result, not a scalar type claim.
+    pub high: Option<RegId>,
+    /// Both IA-32 words are available at every exit; caller use may establish a pair.
+    pub pair_candidate: bool,
     /// Width in bits of the returned value (8, 16, 32, 64; 32/64 for a float in a vector register;
     /// the register's width when not narrower).
     pub bits: u16,
@@ -191,6 +226,16 @@ pub struct Summary {
     pub noreturn: bool,
     /// Every returning exit is proven balanced.
     pub balanced: bool,
+    /// Presentation-only subset of `writes`: IA-32 callee-saved outputs whose changes are
+    /// modeled only because of return loads depending on unknown call stack cleanup.
+    /// Bits index the ABI's callee-saved register list in register-id order.
+    pub stack_dependent_writes: u8,
+    /// Proven bytes the callee pops in addition to the return address. `None` if no
+    /// returning exit was proven, or the exits do not establish one common cleanup.
+    pub stack_cleanup: Option<u16>,
+    /// IA-32 only: a balanced, zero-pop leaf with no escaping stack address, no accesses
+    /// through its stack pointer outside its locals, and no other stores or opaque effects.
+    pub stack_neutral_leaf: bool,
     /// Bytes of incoming stack arguments the function reads, from the first argument position
     /// (above the return address and the shadow space).
     pub stack_bytes: u32,
@@ -220,15 +265,25 @@ impl Summary {
         of.difference(self.writes).difference(self.clobbers)
     }
 
+    /// Callee-saved outputs retained because their return loads depend on unknown call ESP.
+    pub fn stack_dependent_writes(&self, abi: &AbiDesc) -> impl Iterator<Item = RegId> {
+        let mask = self.stack_dependent_writes;
+        abi.callee_saved
+            .iter()
+            .take(8)
+            .enumerate()
+            .filter_map(move |(i, reg)| ((mask >> i) & 1 != 0).then_some(reg))
+    }
+
     /// How many low bits of the entry value of the argument register `reg` the function may use
-    /// (the register's width for any other register, and when nothing narrower is proven; 64
-    /// for a register that is no argument register).
+    /// (the ABI word width for non-argument registers and as the integer upper bound).
     pub fn read_bits(&self, abi: &AbiDesc, reg: RegId) -> u16 {
         let code = |k: usize| if k < 16 { ((self.read_widths >> (2 * k)) & 3) as usize } else { 0 };
+        let word = (abi.stack_slot_bytes * 8) as u16;
         match ParamShape::slot_of(abi, reg) {
-            Some(k) if k < abi.int_args.len() => INT_READ_WIDTHS[code(k)],
+            Some(k) if k < abi.int_args.len() => INT_READ_WIDTHS[code(k)].min(word),
             Some(k) => VEC_READ_WIDTHS[code(k)],
-            None => 64,
+            None => word,
         }
     }
 }
@@ -427,6 +482,12 @@ pub trait Strings {
     /// The bytes (without the terminator) of a NUL-terminated string literal in read-only memory
     /// at `va`.
     fn string_at(&self, va: u64) -> Option<&[u8]>;
+
+    /// A bounded, file-backed narrow printf format in nonwritable data. Called only after a
+    /// reaching store supplies the address in the prototype's fixed format slot.
+    fn printf_format_at(&self, _va: u64) -> Option<&[u8]> {
+        None
+    }
 }
 
 /// What the interface stage is told about the image and the function.
@@ -506,22 +567,26 @@ pub struct Param {
     pub name: Option<&'static str>,
 }
 
+/// A stack argument read from memory at the call rather than from a reaching store's value.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum StackArgLoad {
+    /// A frame object (or incoming parameter), at an entry-relative offset.
+    Frame { offset: i64, size: u32 },
+    /// An IA-32 word at an offset from the call's ESP snapshot.
+    CallSpWord { offset: i64 },
+}
+
 /// One argument of a call.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Arg {
     pub loc: Loc,
     /// The value passed: a snapshot operand, or the stored value of a prepared stack argument.
-    /// `None`: the location was not found written (printed as unknown), or, for a register and
-    /// for a stack slot marked `unread`, the callee does not read it and the call sets nothing
-    /// there (printed `__noarg`).
+    /// `None`: use `stack_load` if present; otherwise the location is unknown, or the callee
+    /// does not read it and the call sets nothing there (printed `__noarg`).
     pub value: Option<Inst>,
     /// A stack slot of the callee's list that the callee does not read.
     pub unread: bool,
-    /// A stack argument without one store that reaches the call: the frame slot (entry offset,
-    /// bytes) whose content at the call the callee reads there. The text prints that slot's
-    /// variable (`f(.., local_20)` after `if (c) local_20 = a; else local_20 = b;`; a tail
-    /// call's own incoming argument, handed on, prints as that parameter).
-    pub slot: Option<(i64, u32)>,
+    pub stack_load: Option<StackArgLoad>,
     /// The prepared stack-argument store this argument claims.
     pub store: Option<Inst>,
     /// The store may be left out of the statement list (see INTERFACE.md, "Prepared stores").
@@ -558,7 +623,8 @@ pub struct CallArgs {
     /// Index of the first variadic argument, when the callee is variadic.
     pub variadic_from: Option<u32>,
     pub evidence: Evidence,
-    /// Result registers whose value the function uses (`x = f(...)`), primary first.
+    /// Result registers the function uses (`x = f(...)`), primary first. A known IA-32
+    /// register-pair result records both registers, even when a word is unused.
     pub results: [Option<RegId>; 2],
     /// Result registers whose value is used other than by being returned unchanged.
     pub semantic: RegSet,
@@ -567,10 +633,10 @@ pub struct CallArgs {
     /// The call's result flows to this function's own result (`return f(...)`, a tail call).
     pub forwards_result: bool,
     /// What the function does with each of the callee's possible result registers (the ABI's
-    /// first integer and first vector result register, in that order), whatever the callee's
+    /// first integer, first vector and IA-32 second integer register, in that order), whatever the callee's
     /// printed result is: return demand reads these, so that a caller that reads `xmm0` after
     /// a call is a use of the callee's `double` even when the callee prints `rax`.
-    pub result_use: [ResultUse; 2],
+    pub result_use: [ResultUse; 3],
     /// Argument slots the callee reads beyond its printed parameters (its list is "at least
     /// these") that this call sets for it: a value defined only for this call (a constant, or a
     /// value whose only use is this snapshot). Printed as `likely` arguments; return demand's
@@ -600,7 +666,7 @@ pub struct CallArgs {
     pub extra_forwards: u32,
     /// The callee's list is "at least these" (`ParamShape::extra`): it may read argument
     /// registers this call does not print. Also set for a `presented` call (lifted with the
-    /// ABI's defaults, its snapshot keeps every argument register the text does not show).
+    /// ABI's defaults), or for an IA-32 prototype whose variadic stack tail is unknown.
     pub open: bool,
     /// For a direct call of an unknown callee: the integer argument slots the call sets for it (a
     /// constant that is no leftover, or a value made for the call alone): what a presented list
@@ -633,12 +699,15 @@ pub enum ResultUse {
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct FuncResult {
     pub shape: ResultShape,
+    /// On IA-32, every modeled return writes through the incoming first stack word and
+    /// leaves that same pointer in EAX. This describes storage flow, not a source signature.
+    pub returns_written_stack_pointer: bool,
     /// The decision came from the function's own prototype.
     pub from_prototype: bool,
     /// Return demand changed the decision (`InterfaceContext::result_demand`).
     pub by_demand: bool,
-    /// The other first result register (`xmm0` beside `rax`, or the reverse), printed too: it
-    /// holds a value computed for the result (presentation only; the summary's shape names one).
+    /// A second result register that holds a value computed for the result, printed alongside
+    /// the first (presentation only; the summary's shape names one).
     pub also: Option<RegId>,
     /// The function prints `void` (`likely`) although `candidate.reg` holds a value at every
     /// returning exit: a weak candidate ([`ResultShape::weak`]) that no known caller reads.
@@ -650,12 +719,13 @@ pub struct FuncResult {
     pub unused_voids: bool,
 }
 
-/// Return demand of the ABI's first integer and first vector result register (INTERFACE.md,
-/// section 5).
+/// Return demand of the ABI's primary integer and vector result registers and, on IA-32,
+/// the high word of an integer result pair.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct ResultDemands {
     pub int: ResultDemand,
     pub vec: ResultDemand,
+    pub high: ResultDemand,
 }
 
 /// What the callers do with a function's result register (INTERFACE.md, "Return demand"): known
@@ -703,9 +773,13 @@ pub struct Interface {
     /// Where the registers of `params_extra` go: `EXTRA_*` bits.
     pub params_extra_why: u8,
     pub result: FuncResult,
+    /// Callees not yet known to return a pair. If all do, this function returns a pair too.
+    pub pair_dependencies: Vec<Va>,
     /// By instruction id (the order of the walk over the blocks).
     pub calls: Vec<CallArgs>,
     pub args: Vec<Arg>,
+    /// Snapshot registers a callee with stack-dependent outputs may read, separate from its parameters.
+    pub call_register_inputs: Vec<(Inst, RegSet)>,
     /// Notes for the header (rule decisions worth showing).
     pub notes: Vec<&'static str>,
     /// With `InterfaceContext::verify`: the first violation [`check_summary`] found.
@@ -725,8 +799,10 @@ impl Interface {
         self.params_extra = RegSet::EMPTY;
         self.params_extra_why = 0;
         self.result = FuncResult::default();
+        self.pair_dependencies.clear();
         self.calls.clear();
         self.args.clear();
+        self.call_register_inputs.clear();
         self.notes.clear();
         self.check = None;
         self.addresses.clear();
@@ -751,6 +827,7 @@ impl Interface {
     /// snapshot operand by an equal value); drops calls that are gone. `frame` must be up to date.
     pub fn refresh(&mut self, func: &Function, frame: &FrameInfo) {
         self.calls.retain(|call| func.inst_block(call.call).is_some());
+        self.call_register_inputs.retain(|&(call, _)| func.inst_block(call).is_some());
         for call in &self.calls {
             let (start, len) = (call.args.0 as usize, call.args.1 as usize);
             for arg in self.args.get_mut(start..start + len).unwrap_or(&mut []) {
@@ -841,9 +918,19 @@ pub fn analyze_interface(
     drop(t);
     summary.known = true;
     summary.writes = exits.writes;
+    if !exits.stack_dependent_writes.is_empty() {
+        for (i, reg) in abi.callee_saved.iter().take(8).enumerate() {
+            if exits.stack_dependent_writes.contains(reg) {
+                summary.stack_dependent_writes |= 1 << i;
+            }
+        }
+    }
     summary.clobbers = exits.clobbers;
     summary.noreturn = ctx.noreturn;
     summary.balanced = frame.balanced;
+    summary.stack_cleanup = stack_cleanup(func, ctx, &exits, frame);
+    summary.stack_neutral_leaf =
+        frame.local_stack_leaf && summary.balanced && summary.stack_cleanup == Some(0);
     summary.stack_bytes = stack_bytes(abi, frame);
     let t = fd_core::phase!("interface.reads");
     s.reads.sound(func, &s.cfg, abi, ctx, summary.writes, exits.has_ijump);
@@ -888,7 +975,8 @@ fn value_addresses(func: &Function, out: &mut Vec<u64>) {
             let op = func.op(inst);
             let mut note = |i: usize, arg: Inst| {
                 let as_target = matches!(op, Op::Call | Op::TailCall | Op::IndirectJump) && i == 0;
-                let as_address = op == Op::Load || (op == Op::Store && i == 0);
+                // The checked write has only an address, binary32 bits, and a predicate.
+                let as_address = matches!(op, Op::Load | Op::StoreCheckedIf) || (op == Op::Store && i == 0);
                 if as_target || as_address || func.ty(arg) != ptr {
                     return;
                 }
@@ -916,6 +1004,53 @@ fn value_addresses(func: &Function, out: &mut Vec<u64>) {
     }
     out.sort_unstable();
     out.dedup();
+}
+
+/// Join cleanup over every returning exit. The stack stage proves the post-return height
+/// for each `ret`, and proves the pre-transfer height is the entry height for each tail call.
+fn stack_cleanup(
+    func: &Function,
+    ctx: &InterfaceContext,
+    exits: &exits::Exits,
+    frame: &FrameInfo,
+) -> Option<u16> {
+    if exits.has_ijump {
+        return None;
+    }
+    let mut count = 0;
+    let mut cleanup = None;
+    for exit in frame.exits.iter().filter(|exit| func.inst_block(exit.inst).is_some()) {
+        let site = func.site(func.inst(exit.inst).site());
+        let pop = if exit.tail_call {
+            if func.isa().ptr_bits != 32 || site.target.is_none() {
+                return None;
+            }
+            // Only a published machine summary can prove cleanup here, not a prototype
+            // or the Opaque assumption for an unpublished target (including a tail cycle).
+            let Callee::Summary(callee, Evidence::Proven) =
+                ctx.callees?.callee(func.inst_va(exit.inst), site.target, true)
+            else {
+                return None;
+            };
+            if !callee.known {
+                return None;
+            }
+            if callee.noreturn {
+                continue;
+            }
+            callee.stack_cleanup?
+        } else {
+            site.return_pop
+        };
+        if exit.balance != crate::stack::Balance::Balanced {
+            return None;
+        }
+        count += 1;
+        if cleanup.replace(pop).is_some_and(|other| other != pop) {
+            return None;
+        }
+    }
+    if count == exits.returning { cleanup } else { None }
 }
 
 /// Bytes of incoming stack arguments read: from the first argument position to the end of the

@@ -1,6 +1,6 @@
 //! Stand-in for hosts that cannot execute x86-64 instructions natively.
 
-use super::{Error, Outcome};
+use super::{Error, Mode, Outcome};
 use crate::mem::Memory;
 use crate::state::CpuState;
 
@@ -9,7 +9,7 @@ pub const SUPPORTED: bool = false;
 pub struct Runner;
 
 impl Runner {
-    pub fn new() -> Result<Self, Error> {
+    pub fn new(_: Mode) -> Result<Self, Error> {
         Err(Error::Unsupported)
     }
 

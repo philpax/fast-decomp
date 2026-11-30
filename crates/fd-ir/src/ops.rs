@@ -147,10 +147,15 @@ ops! {
     FToSI "ftosi" Fixed(1), FToI, P | L;
     FToUI "ftoui" Fixed(1), FToI, P | L;
 
+    X87StoreM32 "x87storem32" Fixed(3), None, P;
+    X87MulM32 "x87mulm32" Fixed(3), None, P;
+    X87AddM32 "x87addm32" Fixed(3), None, P;
+
     Shuffle "shuffle" Fixed(2), None, P | L;
 
     Load "load" Fixed(1), None, 0;
     Store "store" Fixed(2), None, V;
+    StoreCheckedIf "storecheckedif" Fixed(3), None, V;
     SetReg "setreg" Fixed(1), None, V;
     Call "call" Variadic, None, S | V;
     CallDef "calldef" Fixed(1), None, 0;
@@ -244,8 +249,8 @@ impl Op {
         self.flags() & V != 0
     }
 
-    /// A pure op that can trap (integer division). Other trapping instructions (`TrapIf`, `Trap`)
-    /// are not pure.
+    /// A pure op that can trap (integer division). `TrapIf`, `Trap` and `StoreCheckedIf` can
+    /// also trap but are not pure.
     #[inline]
     pub fn may_trap(self) -> bool {
         matches!(self, Op::UDiv | Op::SDiv | Op::URem | Op::SRem)
@@ -447,6 +452,8 @@ kind_enum! {
         Abort = "abort",
         Halt = "hlt",
         Other = "other",
+        /// Pending unmasked x87 floating-point exception (x86 `#MF`).
+        X87FloatingPoint = "mf",
     }
 }
 
@@ -533,6 +540,9 @@ mod tests {
         }
         assert_eq!(IntCC::from_raw(10), None);
         assert_eq!(TrapKind::from_name("de"), Some(TrapKind::DivideError));
+        assert_eq!(TrapKind::from_raw(7), Some(TrapKind::Other));
+        assert_eq!(TrapKind::from_raw(8), Some(TrapKind::X87FloatingPoint));
+        assert_eq!(TrapKind::from_name("mf"), Some(TrapKind::X87FloatingPoint));
         assert_eq!(TrapKind::from_name("nope"), None);
         assert_eq!(MemEffect::ReadWrite.to_string(), "rw");
         for raw in 0..10 {

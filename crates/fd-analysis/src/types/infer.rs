@@ -465,7 +465,7 @@ fn call_evidence(
                     let signed = shape.signed & (1 << slot) != 0;
                     s.mark(func, value, kind_flags(shape.kind(slot), signed, likely));
                     let tag = shape.tag(slot);
-                    if !tag.is_none() && func.ty(value).bits() == 64 && !is_const(func, value) {
+                    if !tag.is_none() && func.ty(value) == func.isa().ptr_ty() && !is_const(func, value) {
                         s.adopted.push((value, tag));
                     }
                 }
@@ -533,7 +533,7 @@ fn proto_value(
 ) {
     let width = func.ty(value).bits();
     let flags = match class {
-        ValueClass::Pointer if width == 64 => {
+        ValueClass::Pointer if func.ty(value) == func.isa().ptr_ty() => {
             if let Some(record) = ctype.and_then(|c| c.record)
                 && !is_const(func, value)
             {
@@ -635,7 +635,7 @@ fn this_evidence(func: &Function, abi: &AbiDesc, ctx: &TypeContext, s: &mut Type
         first
     };
     let Some((reg, value)) = chosen else { return };
-    if func.ty(value).bits() != 64 {
+    if func.ty(value) != func.isa().ptr_ty() {
         return;
     }
     s.mark(func, value, PTR_LIKELY);
@@ -648,7 +648,10 @@ fn this_evidence(func: &Function, abi: &AbiDesc, ctx: &TypeContext, s: &mut Type
 fn flow_evidence(func: &Function, ctx: &TypeContext, s: &mut TypeScratch) {
     s.flow_roots.clear();
     for &(value, class) in ctx.flow {
-        if value.index() < s.parent.len() && func.inst_block(value).is_some() && func.ty(value).bits() == 64 {
+        if value.index() < s.parent.len()
+            && func.inst_block(value).is_some()
+            && func.ty(value) == func.isa().ptr_ty()
+        {
             s.mark(func, value, PTR_LIKELY);
             s.flow_roots.push((value.as_u32(), class));
         }
@@ -677,7 +680,7 @@ fn call_kinds(func: &Function, abi: &AbiDesc, interface: &Interface, s: &mut Typ
             let Some(slot) = ParamShape::slot_of(abi, reg) else { continue };
             // A constant says nothing here (0 is a null pointer or a number, an address a
             // pointer or a key).
-            if func.ty(value).bits() != 64 || is_const(func, value) {
+            if func.ty(value) != func.isa().ptr_ty() || is_const(func, value) {
                 continue;
             }
             match kind(s, value) {
@@ -695,7 +698,7 @@ fn call_kinds(func: &Function, abi: &AbiDesc, interface: &Interface, s: &mut Typ
                 if func.op(inst) != Op::CallDef || func.args(inst).first() != Some(&call.call) {
                     break;
                 }
-                if func.inst(inst).reg() == reg && func.ty(inst).bits() == 64 {
+                if func.inst(inst).reg() == reg && func.ty(inst) == func.isa().ptr_ty() {
                     result = kind(s, inst);
                 }
                 cursor = func.next_inst(inst);
@@ -713,7 +716,7 @@ fn memory(func: &Function, s: &mut TypeScratch) {
         for inst in func.block_insts(block) {
             let (addr, value, write) = match func.op(inst) {
                 Op::Load => (func.args(inst)[0], inst, false),
-                Op::Store => (func.args(inst)[0], func.args(inst)[1], true),
+                Op::Store | Op::StoreCheckedIf => (func.args(inst)[0], func.args(inst)[1], true),
                 _ => continue,
             };
             if func.ty(addr) != ptr_ty {
@@ -744,11 +747,11 @@ fn decompose(func: &Function, s: &mut TypeScratch, addr: Inst) -> Option<(Inst, 
         match func.op(v) {
             Op::Add if func.inst(v).lane().is_scalar() => {
                 let (a, b) = (func.args(v)[0], func.args(v)[1]);
-                if let Some(c) = func.const_u64(b) {
-                    offset = offset.wrapping_add(c as i64);
+                if let Some(c) = crate::signed_const(func, b) {
+                    offset = offset.wrapping_add(c);
                     v = a;
-                } else if let Some(c) = func.const_u64(a) {
-                    offset = offset.wrapping_add(c as i64);
+                } else if let Some(c) = crate::signed_const(func, a) {
+                    offset = offset.wrapping_add(c);
                     v = b;
                 } else {
                     let (ia, ib) = (index_like(func, s, a), index_like(func, s, b));
@@ -770,8 +773,8 @@ fn decompose(func: &Function, s: &mut TypeScratch, addr: Inst) -> Option<(Inst, 
             }
             Op::Sub if func.inst(v).lane().is_scalar() => {
                 let (a, b) = (func.args(v)[0], func.args(v)[1]);
-                let c = func.const_u64(b)?;
-                offset = offset.wrapping_sub(c as i64);
+                let c = crate::signed_const(func, b)?;
+                offset = offset.wrapping_sub(c);
                 v = a;
             }
             Op::Const | Op::ConstWide => return None,
@@ -928,7 +931,7 @@ fn arithmetic(func: &Function, s: &mut TypeScratch) {
 }
 
 /// The type a class's evidence gives a value of `bits` bits, and whether it is a conflict.
-pub(super) fn decide(flags: u16, bits: u32) -> (ValueType, bool) {
+pub(super) fn decide(flags: u16, bits: u32, pointer_bits: u32) -> (ValueType, bool) {
     let mut vt = ValueType::UNKNOWN;
     if flags & FRAME != 0 || bits == 1 {
         return (vt, false);
@@ -938,7 +941,7 @@ pub(super) fn decide(flags: u16, bits: u32) -> (ValueType, bool) {
     let float = flags & FLOAT != 0;
     let float_likely = flags & FLOAT_LIKELY != 0;
     let any_pointer = pointer || pointer_likely;
-    if any_pointer && bits == 64 && !float && flags & NOT_PTR == 0 {
+    if any_pointer && bits == pointer_bits && !float && flags & NOT_PTR == 0 {
         vt.kind = Kind::Ptr;
         vt.evidence = if pointer { Evidence::Proven } else { Evidence::Likely };
         return (vt, false);
@@ -975,7 +978,7 @@ fn outputs(func: &Function, abi: &AbiDesc, interface: &Interface, s: &mut TypeSc
         let (mut vt, conflict) = if root == last_root {
             last
         } else {
-            let decided = decide(s.flags[root as usize], bits);
+            let decided = decide(s.flags[root as usize], bits, u32::from(func.isa().ptr_bits));
             if decided.1 && root == i {
                 out.stats.conflicts += 1;
             }
@@ -1023,7 +1026,7 @@ fn outputs(func: &Function, abi: &AbiDesc, interface: &Interface, s: &mut TypeSc
                 Some(t) => {
                     let (entry_root, own_root) = (s.find(entry) as usize, s.find(t) as usize);
                     let flags = s.flags[own_root] | (s.flags[entry_root] & (SIGNED | UNSIGNED));
-                    decide(flags, u32::from(param.bits)).0
+                    decide(flags, u32::from(param.bits), u32::from(func.isa().ptr_bits)).0
                 }
                 None => vt,
             };
@@ -1130,7 +1133,7 @@ fn returned_type(func: &Function, interface: &Interface, s: &mut TypeScratch, v:
     if narrow.is_some() && data.op == Op::SExt {
         flags |= SIGNED;
     }
-    let mut vt = decide(flags, func.ty(value).bits()).0;
+    let mut vt = decide(flags, func.ty(value).bits(), u32::from(func.isa().ptr_bits)).0;
     if vt.kind == Kind::Ptr {
         vt.pointee = s.shapes.view_of(root);
     }
@@ -1140,7 +1143,7 @@ fn returned_type(func: &Function, interface: &Interface, s: &mut TypeScratch, v:
 /// The type of one value, from its class.
 fn type_of(func: &Function, s: &mut TypeScratch, v: Inst) -> ValueType {
     let root = s.find(v);
-    let mut vt = decide(s.flags[root as usize], func.ty(v).bits()).0;
+    let mut vt = decide(s.flags[root as usize], func.ty(v).bits(), u32::from(func.isa().ptr_bits)).0;
     if vt.kind == Kind::Ptr {
         vt.pointee = s.shapes.view_of(root);
     }
@@ -1248,7 +1251,7 @@ fn passes(
             (Loc::Reg(reg), Some(value)) if ParamShape::slot_of(abi, reg) == Some(0) => Some(value),
             _ => None,
         });
-        let Some(value) = first.filter(|&v| func.ty(v).bits() == 64) else { continue };
+        let Some(value) = first.filter(|&v| func.ty(v) == func.isa().ptr_ty()) else { continue };
         // (A member object of a class is named by the class; a library record has none.)
         let tag_of = |s: &mut TypeScratch, v: Inst| {
             let root = s.find(v);

@@ -179,7 +179,7 @@ pub(crate) const OPS: &[Op] = &[
     },
     Op {
         name: "vtables",
-        about: "Virtual function tables: table, class, evidence, slot, function, name, installers. Paged.",
+        about: "Virtual function tables (PE32: validated MSVC RTTI address points, code-pointer prefixes and PMDs). Paged.",
         params: &[
             p("class", Kind::Str, "keep tables whose class contains this (ignoring case)"),
             LIMIT_P,
@@ -708,7 +708,7 @@ impl Server {
         let stats = self.resident.open_stats();
         j.str_field("binary", &self.file);
         j.str_field("format", &format!("{:?}", session.image().format()));
-        j.str_field("abi", if session.abi().args_share_positions { "win64" } else { "sysv" });
+        j.str_field("abi", session.abi().name);
         j.u64_field("functions", session.program().num_functions() as u64);
         match session.project() {
             Some(b) => j.str_field("project", &b.project.dir.display().to_string()),
@@ -1014,11 +1014,14 @@ impl Server {
 
     fn vtables(&self, j: &mut JsonWriter, params: &Params<'_>) -> Result<(), OpError> {
         let session = self.session();
-        let index = self.index()?;
-        let view = session.view();
         let mut buffer = Vec::new();
-        fd_pipeline::write_vtables(&mut buffer, session, &view, index)
-            .map_err(|e| failed("internal", e.to_string()))?;
+        if fd_pipeline::fd_classes::rtti::pe32::applies_to(session.image()) {
+            fd_pipeline::write_pe32_vtables(&mut buffer, session)
+        } else {
+            let index = self.index()?;
+            fd_pipeline::write_vtables(&mut buffer, session, &session.view(), index)
+        }
+        .map_err(|e| failed("internal", e.to_string()))?;
         let class = params.str("class")?.map(str::to_lowercase);
         let keep = |header: &[&str], row: &[&str]| {
             class.as_ref().is_none_or(|c| column(header, row, "class").to_lowercase().contains(c))

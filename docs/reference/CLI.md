@@ -44,9 +44,9 @@ applies a project made for another binary (by address, unverified; otherwise ref
 **Exit codes**: 0 success; 1 the command ran and found problems (an internal error or a
 verification failure in `decompile`, `export`, `bench` or `selfcheck`, or an output it could not
 write); 2 bad usage or an input that cannot be processed. Errors go to standard error as
-`fast-decomp: <file>: <what>`, for example `unsupported file: ELF32 (ARM) (supported: PE32+
-x86-64, ELF64 x86-64, Mach-O 64 arm64)` or `unsupported architecture: function discovery handles
-x86-64 only, the image is Aarch64`.
+`fast-decomp: <file>: <what>`, for example `unsupported file: ELF32 (ARM) (supported: PE and ELF
+x86/x86-64, Mach-O 64 arm64)` or `unsupported architecture: function discovery handles
+x86-64 and IA-32, the image is Aarch64`.
 
 Every run checks each function's region tree before printing it (PIPELINE.md, "The tree check"): a
 tree that fails is never printed; the function is an internal error whose header says why and
@@ -276,7 +276,7 @@ threading (OPT.md section 5), for comparisons.
 | `name_source` | `user` (the project), `symbol`, `export`, `import`, `pdb`, `dwarf`, `string`, `table`, `vtable`, or `null` (`sub_<hex>`) |
 | `replaces` | for a project's name: `{name, source}` of the name it replaces |
 | `state`, `size`, `instructions` | as in the header |
-| `signature` | `text` (the declaration line of the text), `source` (`project` when a `sig` gives it, else `analysis`), `params`: `[{name, location, status}]` (`location` a register or `stack+0x8`; `status` `asserted`, `proven` or `likely`), `result`: `{location, void, status}` or `null` |
+| `signature` | `text` (the declaration line of the text), `source` (`project` when a `sig` gives it, else `analysis`), `params`: `[{name, location, status}]` (`location` a register or `stack+0x8`; `status` `asserted`, `proven` or `likely`), `result`: `{location, void, status}` or `null`. A multi-register IA-32 result also carries the ordered `locations` array. |
 | `callees` | per call site `{site, kind, address, name}` (`kind` `call`, `import`, `indirect`), then `{kind: "tail", address, name}` per tail call |
 | `callers` | `{address, name, kind}` (`call` or `tail`), each caller once |
 | `strings` | `{address, text}` of the string literals the function uses |
@@ -285,6 +285,14 @@ threading (OPT.md section 5), for comparisons.
 | `project` | `comment`, `line_comments` (`[{address, comment}]`), `notes` (what of the project could not apply: raw accesses, a short signature, two anchors, unprinted comments) |
 | `diagnostics` | `{severity, code, message, address}` |
 | `text` | the text `decompile` prints |
+
+On Windows x86, the signature and local direct call sites may include a calling convention comment.
+`decompile --json` and `serve decompile` also expose it as an optional `convention` object on
+`signature` and direct `callees` records: `{name, status, proven_purge?}`. An explicit project
+keyword is `asserted`; a keyword inferred from register reads, stack reads and a proven callee
+purge is `likely`. `proven_purge` is the number of bytes popped by the callee beyond the return
+address, not proof of the source convention. Missing evidence, a plain return without argument
+reads, or ECX alone do not pick a convention. The labels do not change the arguments or cleanup.
 
 ## serve, mcp
 
@@ -477,7 +485,25 @@ from code: `referenced no`.)
 
 ## vtables
 
-`vtables FILE [--jobs N]`: the rows of `vtables.tsv`.
+`vtables FILE [--jobs N]`: the rows of `vtables.tsv`, except for PE32 images.
+
+On PE32, `vtables` reports one row per validated signature-0 MSVC RTTI address point
+(`evidence=msvc-pe32`) after ordinary discovery, without running the function-analysis stage
+or building the class model. The row includes the class name, Complete Object Locator and
+TypeDescriptor addresses, subobject and constructor displacement fields, and hierarchy address
+and attributes. The last two TSV fields are JSON arrays:
+
+- `slot_prefix`: consecutive four-byte, file-backed code pointers in order (array indices
+  are the slot indices). Each `target` is a pointer value; `function` is that address only if
+  ordinary discovery already identified an exact entry there, otherwise `null`. The prefix
+  does not establish exact table length, slot ownership, or new function boundaries.
+- `bases`: RTTI records in hierarchy order, complete type first. Each contains the base's raw
+  name, TypeDescriptor address, descendant count (`contained`), attributes, signed PMD
+  (`mdisp`, `pdisp`, `vdisp`), and its hierarchy address when present. `static_offset` is
+  `null` for a dynamic PMD (virtual-base lookup), including when `mdisp` is zero.
+
+`--no-class-metadata` suppresses these PE32 rows. This query does not change `classes`,
+`class`, or export files.
 
 <!-- output-corpus: fast-decomp vtables "$FD_CORPUS/small/cpp-gcc-O2" -->
 ```

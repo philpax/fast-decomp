@@ -1,4 +1,4 @@
-//! x86-64: instruction classification over `iced-x86`, padding, slot-jump scanning and the
+//! x86: instruction classification over `iced-x86`, padding, slot-jump scanning and the
 //! register effects used by the jump-table prover (which lives in [`crate::x86_tables`]).
 
 use fd_core::Va;
@@ -13,9 +13,9 @@ use crate::isa::{
 };
 use crate::program::Thunk;
 
-pub(crate) struct X86;
+pub(crate) struct X86<const BITS: u32>;
 
-pub(crate) struct X86Cursor<'a> {
+pub(crate) struct X86Cursor<'a, const BITS: u32> {
     decoder: Decoder<'a>,
     va: u64,
     instr: Instruction,
@@ -45,7 +45,7 @@ fn tracked(register: Register) -> Option<usize> {
     }
 }
 
-impl X86Cursor<'_> {
+impl<const BITS: u32> X86Cursor<'_, BITS> {
     /// Keeps [`X86Cursor::constants`] up to date after a decode. Only instructions without
     /// implicit register operands keep what is known: anything else forgets everything. A
     /// call is applied at the next decode, so that its own arguments can be read after it.
@@ -144,7 +144,7 @@ impl X86Cursor<'_> {
     }
 }
 
-impl Cursor for X86Cursor<'_> {
+impl<const BITS: u32> Cursor for X86Cursor<'_, BITS> {
     fn seek(&mut self, offset: usize) {
         // An offset past the end leaves the decoder where it is; `step` then reports `Invalid`
         // because the caller never asks for an address outside the range.
@@ -172,6 +172,11 @@ impl Cursor for X86Cursor<'_> {
                 Code::Hlt => Flow::Trap(Trap::Break),
                 _ => Flow::Next,
             },
+            FlowControl::Call | FlowControl::IndirectCall
+                if BITS == 32 && matches!(instr.code(), Code::Call_rel16 | Code::Call_rm16) =>
+            {
+                Flow::Stop
+            }
             FlowControl::Call if instr.is_call_near() => Flow::Call(instr.near_branch_target()),
             // syscall, sysenter, vmcall...: they return to the next instruction.
             FlowControl::Call => Flow::Next,
@@ -182,7 +187,12 @@ impl Cursor for X86Cursor<'_> {
             FlowControl::UnconditionalBranch => Flow::Stop,
             FlowControl::IndirectBranch => Flow::JumpIndirect,
             FlowControl::ConditionalBranch => Flow::CondJump(instr.near_branch_target()),
-            FlowControl::Return if instr.mnemonic() == Mnemonic::Ret => Flow::Return,
+            FlowControl::Return
+                if instr.mnemonic() == Mnemonic::Ret
+                    && !(BITS == 32 && matches!(instr.code(), Code::Retnw | Code::Retnw_imm16)) =>
+            {
+                Flow::Return
+            }
             FlowControl::Return => Flow::Stop,
             FlowControl::Interrupt => match instr.code() {
                 Code::Int3 | Code::Int1 => Flow::Trap(Trap::Break),
@@ -197,20 +207,22 @@ impl Cursor for X86Cursor<'_> {
             FlowControl::Exception => Flow::Trap(Trap::Undefined),
         };
         let len = instr.len() as u32;
-        self.track_loads();
-        match flow {
-            Flow::Call(_) | Flow::CallIndirect => self.after_call = true,
-            Flow::Next => self.track_constants(),
-            // Any other transfer: the decode goes on at an address a `seek` names, or on the
-            // not-taken side, where the registers hold what they held.
-            _ => {}
+        if BITS == 64 {
+            self.track_loads();
+            match flow {
+                Flow::Call(_) | Flow::CallIndirect => self.after_call = true,
+                Flow::Next => self.track_constants(),
+                // Any other transfer: the decode goes on at an address a `seek` names, or on the
+                // not-taken side, where the registers hold what they held.
+                _ => {}
+            }
         }
         Step { len, flow }
     }
 
     fn argument_constant(&self, index: usize) -> Option<(u64, u64)> {
-        // `rcx`, `rdx`: the convention of a PE's imports.
-        self.constants.get(index + 1).copied().flatten()
+        // `rcx`, `rdx`: the Win64 convention used by the argument-based noreturn rules.
+        if BITS == 32 { None } else { self.constants.get(index + 1).copied().flatten() }
     }
 
     fn set_result(&mut self, value: u64) {
@@ -226,6 +238,7 @@ impl Cursor for X86Cursor<'_> {
         let instr = &self.instr;
         if instr.op0_kind() != OpKind::Memory
             || !(instr.is_jmp_near_indirect() || instr.is_call_near_indirect())
+            || (BITS == 32 && instr.memory_size().size() != 4)
         {
             return None;
         }
@@ -238,7 +251,13 @@ impl Cursor for X86Cursor<'_> {
         if instr.is_ip_rel_memory_operand() {
             return (instr.mnemonic() == Mnemonic::Lea).then(|| instr.ip_rel_memory_address());
         }
-        if !immediates || !matches!(instr.mnemonic(), Mnemonic::Mov | Mnemonic::Push) {
+        if !immediates {
+            return None;
+        }
+        if BITS == 32 && instr.mnemonic() == Mnemonic::Lea && instr.op0_register().is_gpr32() {
+            return constant_address(instr);
+        }
+        if !matches!(instr.mnemonic(), Mnemonic::Mov | Mnemonic::Push) {
             return None;
         }
         let last = instr.op_count().checked_sub(1)?;
@@ -276,7 +295,7 @@ impl Cursor for X86Cursor<'_> {
             {
                 !relaxed
                     || (instr.op0_kind() == OpKind::Memory
-                        && instr.memory_base() == Register::RAX
+                        && matches!(instr.memory_base(), Register::RAX | Register::EAX)
                         && instr.memory_index() == Register::None
                         && instr.op1_register() == Register::AL)
             }
@@ -287,6 +306,19 @@ impl Cursor for X86Cursor<'_> {
     #[inline]
     fn stack_op(&mut self) -> Option<StackOp> {
         let instr = &self.instr;
+        if BITS == 32 {
+            if is_call_next32(instr) {
+                return Some(StackOp::Grow(4));
+            }
+            if matches!(instr.flow_control(), FlowControl::Call | FlowControl::IndirectCall)
+                || (instr.flow_control() == FlowControl::Interrupt && instr.mnemonic() == Mnemonic::Int)
+            {
+                // The calling convention and callee cleanup are not known here; even EBP
+                // may change (a get-PC thunk writes its selected register).
+                return Some(StackOp::LostFrame);
+            }
+            return stack_op(instr, BITS);
+        }
         let names_r11 = |i: u32| {
             instr.op_kind(i) == OpKind::Register && instr.op_register(i).full_register() == Register::R11
         };
@@ -305,7 +337,7 @@ impl Cursor for X86Cursor<'_> {
                 return Some(StackOp::SetScratch(n));
             }
             if std::mem::take(&mut self.scratch) {
-                return Some(match stack_op(instr) {
+                return Some(match stack_op(instr, BITS) {
                     None => StackOp::ClobberScratch,
                     // Writes `r11` and the stack pointer or the frame register: not followed.
                     Some(_) => StackOp::Lost,
@@ -316,7 +348,7 @@ impl Cursor for X86Cursor<'_> {
                 || (matches!(instr.mnemonic(), Mnemonic::Xchg | Mnemonic::Xadd) && names_r11(1)))
         {
             self.scratch = false;
-            return Some(match stack_op(instr) {
+            return Some(match stack_op(instr, BITS) {
                 None => StackOp::ClobberScratch,
                 Some(_) => StackOp::Lost,
             });
@@ -329,7 +361,7 @@ impl Cursor for X86Cursor<'_> {
         {
             return Some(StackOp::FromScratch);
         }
-        stack_op(instr)
+        stack_op(instr, BITS)
     }
 }
 
@@ -352,6 +384,10 @@ fn implicit_stack_codes() -> &'static [u64] {
                     | M::Popf
                     | M::Popfd
                     | M::Popfq
+                    | M::Pusha
+                    | M::Pushad
+                    | M::Popa
+                    | M::Popad
                     | M::Leave
                     | M::Enter
                     | M::Xchg
@@ -368,47 +404,56 @@ fn implicit_stack_codes() -> &'static [u64] {
 /// What `instr` does to `rsp` and `rbp` (see [`StackOp`]). Only the forms compilers use for
 /// frames are understood; any other write of `rsp` is [`StackOp::Lost`], of `rbp`
 /// [`StackOp::ClobberFrame`].
-fn stack_op(instr: &Instruction) -> Option<StackOp> {
+fn stack_op(instr: &Instruction, bits: u32) -> Option<StackOp> {
     use Mnemonic as M;
     let register = |i: u32| (instr.op_kind(i) == OpKind::Register).then(|| instr.op_register(i));
     let full = |i: u32| register(i).map(Register::full_register);
     // Most instructions neither name `rsp` or `rbp` first nor move the stack pointer.
     let code = instr.code() as usize;
     let implicit = implicit_stack_codes().get(code / 64).is_some_and(|word| word >> (code % 64) & 1 != 0);
-    if !implicit && !matches!(full(0), Some(Register::RSP | Register::RBP)) {
+    let mulx = bits == 32 && instr.mnemonic() == M::Mulx;
+    if !implicit && !mulx && !matches!(full(0), Some(Register::RSP | Register::RBP)) {
         return None;
     }
     match instr.mnemonic() {
         // `push rsp` stores the old value: a push like any other.
-        M::Push | M::Pushf | M::Pushfd | M::Pushfq => Some(StackOp::Grow(-instr.stack_pointer_increment())),
-        M::Popf | M::Popfd | M::Popfq => Some(StackOp::Grow(-instr.stack_pointer_increment())),
+        M::Push | M::Pushf | M::Pushfd | M::Pushfq | M::Pusha | M::Pushad | M::Popf | M::Popfd | M::Popfq => {
+            Some(StackOp::Grow(-instr.stack_pointer_increment()))
+        }
+        M::Popa | M::Popad => Some(StackOp::PopFrame(-instr.stack_pointer_increment())),
         M::Pop => Some(match full(0) {
             Some(Register::RSP) => StackOp::Lost,
             Some(Register::RBP) => StackOp::PopFrame(-instr.stack_pointer_increment()),
             _ => StackOp::Grow(-instr.stack_pointer_increment()),
         }),
-        M::Leave if instr.code() == Code::Leaveq => Some(StackOp::Leave),
-        M::Enter if instr.code() == Code::Enterq_imm16_imm8 && instr.immediate8_2nd() == 0 => {
-            Some(StackOp::Enter(i32::from(instr.immediate16())))
+        M::Leave if matches!(instr.code(), Code::Leaved | Code::Leaveq) => {
+            Some(StackOp::Leave((bits / 8) as i32))
         }
-        M::Leave | M::Enter => Some(StackOp::Lost),
-        // Calls return with the stack pointer where it was (P4); a return or jump ends the path.
+        M::Enter
+            if matches!(instr.code(), Code::Enterd_imm16_imm8 | Code::Enterq_imm16_imm8)
+                && instr.immediate8_2nd() == 0 =>
+        {
+            Some(StackOp::Enter { pushed: (bits / 8) as u16, allocated: instr.immediate16() })
+        }
+        M::Leave | M::Enter => Some(if bits == 32 { StackOp::LostFrame } else { StackOp::Lost }),
+        // IA-32 calls were handled by the cursor. A return or jump ends the path.
         M::Call | M::Ret | M::Jmp => None,
         // Read their first operand only.
         M::Cmp | M::Test | M::Bt | M::Nop => None,
-        M::Xchg | M::Xadd => {
+        M::Xchg | M::Xadd | M::Mulx if mulx || instr.mnemonic() != M::Mulx => {
             let (a, b) = (full(0), full(1));
+            let writes_frame = a == Some(Register::RBP) || b == Some(Register::RBP);
             if a == Some(Register::RSP) || b == Some(Register::RSP) {
-                Some(StackOp::Lost)
-            } else if a == Some(Register::RBP) || b == Some(Register::RBP) {
+                Some(if bits == 32 && writes_frame { StackOp::LostFrame } else { StackOp::Lost })
+            } else if writes_frame {
                 Some(StackOp::ClobberFrame)
             } else {
                 None
             }
         }
         mnemonic => match full(0)? {
-            Register::RSP => Some(rsp_write(instr, mnemonic, register(0), register(1))),
-            Register::RBP => Some(rbp_write(instr, mnemonic, register(0), register(1))),
+            Register::RSP => Some(rsp_write(instr, mnemonic, register(0), register(1), bits)),
+            Register::RBP => Some(rbp_write(instr, mnemonic, register(0), register(1), bits)),
             _ => None,
         },
     }
@@ -420,17 +465,21 @@ fn rsp_write(
     mnemonic: Mnemonic,
     dest: Option<Register>,
     src: Option<Register>,
+    bits: u32,
 ) -> StackOp {
-    if dest != Some(Register::RSP) {
-        // A 32-bit write zero-extends; a narrower one merges: neither is a frame operation.
+    let (sp, fp) = stack_registers(bits);
+    if dest != Some(sp) {
+        // A partial-width write is not a frame operation.
         return StackOp::Lost;
     }
-    let constant = |value: i64| i32::try_from(value).ok();
+    let constant = |value: u64| stack_displacement(bits, value);
     let op = match mnemonic {
         Mnemonic::Sub | Mnemonic::Add
-            if matches!(instr.op1_kind(), OpKind::Immediate8to64 | OpKind::Immediate32to64) =>
+            if matches!(instr.op1_kind(), OpKind::Immediate8to64 | OpKind::Immediate32to64)
+                || (bits == 32
+                    && matches!(instr.op1_kind(), OpKind::Immediate8to32 | OpKind::Immediate32)) =>
         {
-            let n = constant(instr.immediate(1) as i64);
+            let n = constant(instr.immediate(1));
             if mnemonic == Mnemonic::Sub {
                 n.map(StackOp::Grow)
             } else {
@@ -438,14 +487,14 @@ fn rsp_write(
             }
         }
         Mnemonic::Lea if instr.memory_index() == Register::None => {
-            let disp = constant(instr.memory_displacement64() as i64);
+            let disp = constant(instr.memory_displacement64());
             match instr.memory_base() {
-                Register::RSP => disp.and_then(i32::checked_neg).map(StackOp::Grow),
-                Register::RBP => disp.map(StackOp::FromFrame),
+                base if base == sp => disp.and_then(i32::checked_neg).map(StackOp::Grow),
+                base if base == fp => disp.map(StackOp::FromFrame),
                 _ => None,
             }
         }
-        Mnemonic::Mov if src == Some(Register::RBP) => Some(StackOp::FromFrame(0)),
+        Mnemonic::Mov if src == Some(fp) => Some(StackOp::FromFrame(0)),
         _ => None,
     };
     op.unwrap_or(StackOp::Lost)
@@ -457,18 +506,28 @@ fn rbp_write(
     mnemonic: Mnemonic,
     dest: Option<Register>,
     src: Option<Register>,
+    bits: u32,
 ) -> StackOp {
-    if dest != Some(Register::RBP) {
+    let (sp, fp) = stack_registers(bits);
+    if dest != Some(fp) {
         return StackOp::ClobberFrame;
     }
     match mnemonic {
-        Mnemonic::Mov if src == Some(Register::RSP) => StackOp::SetFrame(0),
-        Mnemonic::Lea if instr.memory_base() == Register::RSP && instr.memory_index() == Register::None => {
-            i32::try_from(instr.memory_displacement64() as i64)
+        Mnemonic::Mov if src == Some(sp) => StackOp::SetFrame(0),
+        Mnemonic::Lea if instr.memory_base() == sp && instr.memory_index() == Register::None => {
+            stack_displacement(bits, instr.memory_displacement64())
                 .map_or(StackOp::ClobberFrame, StackOp::SetFrame)
         }
         _ => StackOp::ClobberFrame,
     }
+}
+
+fn stack_registers(bits: u32) -> (Register, Register) {
+    if bits == 32 { (Register::ESP, Register::EBP) } else { (Register::RSP, Register::RBP) }
+}
+
+fn stack_displacement(bits: u32, value: u64) -> Option<i32> {
+    if bits == 32 { Some(value as i32) } else { i32::try_from(value as i64).ok() }
 }
 
 /// The stack the unwind codes of a Win64 `UNWIND_INFO` describe: the sum of the pushes and
@@ -508,7 +567,7 @@ fn win64_frame_size(codes: &[u8]) -> Option<i32> {
 }
 
 /// The address of the instruction's memory operand when no register takes part in it.
-fn constant_address(instr: &Instruction) -> Option<u64> {
+pub(crate) fn constant_address(instr: &Instruction) -> Option<u64> {
     if instr.is_ip_rel_memory_operand() {
         return Some(instr.ip_rel_memory_address());
     }
@@ -524,22 +583,26 @@ pub(crate) fn gpr_number(reg: Register) -> Option<u8> {
     full.is_gpr64().then(|| full.number() as u8)
 }
 
+pub(crate) fn is_call_next32(instr: &Instruction) -> bool {
+    instr.code() == Code::Call_rel32_32 && instr.near_branch32() == instr.next_ip32()
+}
+
 /// Whether a call preserves general register `number` under the image's ABI (premise P1).
 pub(crate) fn call_preserves(number: u8, win64: bool) -> bool {
     // rbx, rsp, rbp, r12-r15; Win64 adds rsi and rdi.
     matches!(number, 3 | 4 | 5 | 12..=15) || (win64 && matches!(number, 6 | 7))
 }
 
-fn writes(access: OpAccess) -> bool {
+pub(crate) fn writes(access: OpAccess) -> bool {
     matches!(access, OpAccess::Write | OpAccess::CondWrite | OpAccess::ReadWrite | OpAccess::ReadCondWrite)
 }
 
-impl Isa for X86 {
-    type Cursor<'a> = X86Cursor<'a>;
+impl<const BITS: u32> Isa for X86<BITS> {
+    type Cursor<'a> = X86Cursor<'a, BITS>;
 
-    fn cursor<'a>(bytes: &'a [u8], va: u64) -> X86Cursor<'a> {
+    fn cursor<'a>(bytes: &'a [u8], va: u64) -> X86Cursor<'a, BITS> {
         X86Cursor {
-            decoder: Decoder::with_ip(64, bytes, va, DecoderOptions::NONE),
+            decoder: Decoder::with_ip(BITS, bytes, va, DecoderOptions::NONE),
             va,
             instr: Instruction::default(),
             scratch: false,
@@ -555,9 +618,10 @@ impl Isa for X86 {
             [] => 0,
             [fill @ (0xCC | 0x00), ..] => bytes.iter().take_while(|b| *b == fill).count(),
             [0x90, ..] => 1,
+            _ if BITS == 32 && Self::is_hotpatch_nop(bytes) => 2,
             _ => {
                 let window = bytes.get(..15).unwrap_or(bytes);
-                let instr = Decoder::new(64, window, DecoderOptions::NONE).decode();
+                let instr = Decoder::new(BITS, window, DecoderOptions::NONE).decode();
                 let filler = match instr.mnemonic() {
                     Mnemonic::Nop | Mnemonic::Ud2 => true,
                     // `lea reg, [reg+0]`, the assembler's older multi-byte padding.
@@ -565,7 +629,8 @@ impl Isa for X86 {
                         instr.memory_base() == instr.op0_register()
                             && instr.memory_index() == Register::None
                             && instr.memory_displacement64() == 0
-                            && instr.op0_register().is_gpr64()
+                            && instr.op0_register().is_gpr()
+                            && instr.op0_register().size() == (BITS / 8) as usize
                     }
                     _ => false,
                 };
@@ -579,18 +644,26 @@ impl Isa for X86 {
     }
 
     fn is_hotpatch_nop(bytes: &[u8]) -> bool {
-        bytes.starts_with(&[0x66, 0x90])
+        if BITS == 32 {
+            bytes.starts_with(&[0x8b, 0xff]) || bytes.starts_with(&[0x89, 0xff])
+        } else {
+            bytes.starts_with(&[0x66, 0x90])
+        }
     }
 
     fn scan_slot_jumps(bytes: &[u8], va: u64, from: usize, to: usize, found: &mut dyn FnMut(usize, u64)) {
-        // `FF 25 disp32`: jmp qword ptr [rip+disp32], optionally after `endbr64`.
-        const ENDBR64: [u8; 4] = [0xF3, 0x0F, 0x1E, 0xFA];
+        // `FF 25 disp32`: absolute in IA-32, RIP-relative in long mode.
+        let endbr = [0xF3, 0x0F, 0x1E, if BITS == 32 { 0xFB } else { 0xFA }];
         for at in from..to.min(bytes.len().saturating_sub(5)) {
             if bytes[at] == 0xFF && bytes[at + 1] == 0x25 {
                 let disp = i32::from_le_bytes([bytes[at + 2], bytes[at + 3], bytes[at + 4], bytes[at + 5]]);
-                let slot = va.wrapping_add(at as u64 + 6).wrapping_add_signed(i64::from(disp));
+                let slot = if BITS == 32 {
+                    u64::from(disp as u32)
+                } else {
+                    va.wrapping_add(at as u64 + 6).wrapping_add_signed(i64::from(disp))
+                };
                 found(at, slot);
-                if at >= 4 && bytes[at - 4..at] == ENDBR64 {
+                if at >= 4 && bytes[at - 4..at] == endbr {
                     found(at - 4, slot);
                 }
             }
@@ -608,13 +681,33 @@ impl Isa for X86 {
     }
 
     fn thunk_shape(bytes: &[u8], va: u64) -> Option<Thunk> {
-        let mut decoder = Decoder::with_ip(64, bytes, va, DecoderOptions::NONE);
+        let mut decoder = Decoder::with_ip(BITS, bytes, va, DecoderOptions::NONE);
         let mut code = [Instruction::default(); 3];
         let mut len = 0;
         while decoder.can_decode() {
             let slot = code.get_mut(len)?;
             *slot = decoder.decode();
             len += 1;
+        }
+        if BITS == 32 {
+            return match &code[..len] {
+                [j] if j.is_jmp_short_or_near() => Some(Thunk::Jump { target: Va(j.near_branch_target()) }),
+                [adjust, j]
+                    if adjust.op0_kind() == OpKind::Register
+                        && adjust.op0_register() == Register::ECX
+                        && matches!(j.code(), Code::Jmp_rel32_32 | Code::Jmp_rel8_32) =>
+                {
+                    let delta = match adjust.code() {
+                        Code::Add_rm32_imm8 | Code::Add_rm32_imm32 => adjust.immediate(1) as i32,
+                        Code::Sub_rm32_imm8 | Code::Sub_rm32_imm32 => {
+                            (adjust.immediate(1) as i32).wrapping_neg()
+                        }
+                        _ => return None,
+                    };
+                    Some(Thunk::ThisAdjust { target: Va(j.near_branch_target()), delta })
+                }
+                _ => None,
+            };
         }
         let direct = |j: &Instruction| {
             matches!(j.code(), Code::Jmp_rel32_64 | Code::Jmp_rel8_64).then(|| Va(j.near_branch_target()))
@@ -669,7 +762,7 @@ impl Isa for X86 {
     }
 
     fn unwind_depth(image: &Image, hint: &FuncHint) -> Option<(u32, i32)> {
-        if hint.source != HintSource::Pdata || hint.flags.contains(HintFlags::CHAINED) {
+        if BITS != 64 || hint.source != HintSource::Pdata || hint.flags.contains(HintFlags::CHAINED) {
             return None;
         }
         let record = image.unwind_info(hint)?.record;
@@ -681,7 +774,7 @@ impl Isa for X86 {
     }
 
     fn block_effect(bytes: &[u8], va: u64, reg: u8, win64: bool) -> RegEffect {
-        let mut decoder = Decoder::with_ip(64, bytes, va, DecoderOptions::NONE);
+        let mut decoder = Decoder::with_ip(BITS, bytes, va, DecoderOptions::NONE);
         let mut factory = InstructionInfoFactory::new();
         let mut instr = Instruction::default();
         let mut effect = RegEffect::Keep;
@@ -690,8 +783,18 @@ impl Isa for X86 {
             if instr.is_invalid() {
                 return RegEffect::Set(RegFact::Unknown);
             }
-            if instr.is_call_near() || instr.is_call_near_indirect() || instr.is_call_far_indirect() {
-                if !call_preserves(reg, win64) {
+            if BITS == 32 && is_call_next32(&instr) {
+                if reg == 4 {
+                    effect = RegEffect::Set(RegFact::Unknown);
+                }
+                continue;
+            }
+            if instr.is_call_near()
+                || instr.is_call_near_indirect()
+                || instr.is_call_far_indirect()
+                || (BITS == 32 && matches!(instr.flow_control(), FlowControl::Call | FlowControl::Interrupt))
+            {
+                if BITS == 32 || !call_preserves(reg, win64) {
                     effect = RegEffect::Set(RegFact::Unknown);
                 }
                 continue;
@@ -706,7 +809,8 @@ impl Isa for X86 {
                 }
             }
             if let Some(always) = written {
-                effect = RegEffect::Set(if always { written_fact(&instr, reg) } else { RegFact::Unknown });
+                effect =
+                    RegEffect::Set(if always { written_fact(&instr, reg, BITS) } else { RegFact::Unknown });
             }
         }
         effect
@@ -714,7 +818,7 @@ impl Isa for X86 {
 }
 
 /// What is known about general register `reg` after `instr` wrote it unconditionally.
-pub(crate) fn written_fact(instr: &Instruction, reg: u8) -> RegFact {
+pub(crate) fn written_fact(instr: &Instruction, reg: u8, bits: u32) -> RegFact {
     // Only a write through the destination operand of the whole 32- or 64-bit register is
     // understood; an implicit or partial write leaves the value unknown.
     let dest = instr.op0_register();
@@ -725,6 +829,9 @@ pub(crate) fn written_fact(instr: &Instruction, reg: u8) -> RegFact {
     match instr.mnemonic() {
         Mnemonic::Lea if instr.is_ip_rel_memory_operand() && dest.is_gpr64() => {
             RegFact::Const(instr.ip_rel_memory_address())
+        }
+        Mnemonic::Lea if bits == 32 && dest.is_gpr32() => {
+            constant_address(instr).map_or(RegFact::Unknown, RegFact::Const)
         }
         Mnemonic::Mov
             if matches!(
@@ -744,7 +851,7 @@ pub(crate) fn written_fact(instr: &Instruction, reg: u8) -> RegFact {
         // `bsf`/`bsr` with a zero source leave the whole register as it was.
         Mnemonic::Bsf | Mnemonic::Bsr => RegFact::Unknown,
         // Any other write of a 32-bit register clears the upper half.
-        _ if dest.is_gpr32() => RegFact::Zext(32),
+        _ if dest.is_gpr32() && bits == 64 => RegFact::Zext(32),
         _ => RegFact::Unknown,
     }
 }
@@ -754,7 +861,7 @@ mod tests {
     use super::*;
 
     fn flows(bytes: &[u8]) -> Vec<(u32, Flow)> {
-        let mut cursor = X86::cursor(bytes, 0x1000);
+        let mut cursor = X86::<64>::cursor(bytes, 0x1000);
         let mut out = Vec::new();
         let mut at = 0;
         while at < bytes.len() {
@@ -771,7 +878,7 @@ mod tests {
     /// The constants the argument registers hold at the last instruction of `bytes` (a call or
     /// a jump), after `result` was given for every earlier call.
     fn arguments(bytes: &[u8], result: Option<u64>) -> [Option<u64>; 2] {
-        let mut cursor = X86::cursor(bytes, 0x1000);
+        let mut cursor = X86::<64>::cursor(bytes, 0x1000);
         let mut at = 0;
         loop {
             let step = cursor.step();
@@ -856,52 +963,52 @@ mod tests {
     #[test]
     fn operands_of_interest() {
         // call [rip+0x10] at 0x1000 -> slot 0x1016
-        let mut c = X86::cursor(&[0xFF, 0x15, 0x10, 0, 0, 0], 0x1000);
+        let mut c = X86::<64>::cursor(&[0xFF, 0x15, 0x10, 0, 0, 0], 0x1000);
         c.step();
         assert_eq!(c.constant_slot(), Some(0x1016));
         // jmp [rax*8+0x4000] is not a constant slot.
-        let mut c = X86::cursor(&[0xFF, 0x24, 0xC5, 0x00, 0x40, 0x00, 0x00], 0x1000);
+        let mut c = X86::<64>::cursor(&[0xFF, 0x24, 0xC5, 0x00, 0x40, 0x00, 0x00], 0x1000);
         c.step();
         assert_eq!(c.constant_slot(), None);
         // lea rax, [rip+0x20] at 0x1000 -> 0x1027
-        let mut c = X86::cursor(&[0x48, 0x8D, 0x05, 0x20, 0, 0, 0], 0x1000);
+        let mut c = X86::<64>::cursor(&[0x48, 0x8D, 0x05, 0x20, 0, 0, 0], 0x1000);
         c.step();
         assert_eq!(c.address_operand(false), Some(0x1027));
         // mov edi, 0x401000
-        let mut c = X86::cursor(&[0xBF, 0x00, 0x10, 0x40, 0x00], 0x1000);
+        let mut c = X86::<64>::cursor(&[0xBF, 0x00, 0x10, 0x40, 0x00], 0x1000);
         c.step();
         assert_eq!(c.address_operand(false), None);
         assert_eq!(c.address_operand(true), Some(0x401000));
         assert!(!c.suspicious(false));
         // out dx, al; add [rax], al
-        let mut c = X86::cursor(&[0xEE, 0x00, 0x00], 0x1000);
+        let mut c = X86::<64>::cursor(&[0xEE, 0x00, 0x00], 0x1000);
         c.step();
         assert!(c.suspicious(false) && c.suspicious(true));
         c.step();
         assert!(c.suspicious(false) && c.suspicious(true));
         // add [rdx], al: real code (libpng's `png_do_read_intrapixel`)
-        let mut c = X86::cursor(&[0x00, 0x02], 0x1000);
+        let mut c = X86::<64>::cursor(&[0x00, 0x02], 0x1000);
         c.step();
         assert!(c.suspicious(false) && !c.suspicious(true));
         // seek
-        let mut c = X86::cursor(&[0x90, 0xC3], 0x1000);
+        let mut c = X86::<64>::cursor(&[0x90, 0xC3], 0x1000);
         c.seek(1);
         assert_eq!(c.step().flow, Flow::Return);
     }
 
     #[test]
     fn padding() {
-        assert_eq!(X86::padding_len(&[0xCC, 0xCC, 0xCC, 0x55]), 3);
-        assert_eq!(X86::padding_len(&[0x00, 0x00, 0x55]), 2);
-        assert_eq!(X86::padding_len(&[0x90, 0x90]), 1);
-        assert_eq!(X86::padding_len(&[0x66, 0x90, 0x55]), 2);
-        assert_eq!(X86::padding_len(&[0x0F, 0x1F, 0x44, 0x00, 0x00, 0x55]), 5);
-        assert_eq!(X86::padding_len(&[0x66, 0x2E, 0x0F, 0x1F, 0x84, 0x00, 0, 0, 0, 0, 0x55]), 10);
-        assert_eq!(X86::padding_len(&[0x0F, 0x0B]), 2);
-        assert_eq!(X86::padding_len(&[0x48, 0x8D, 0x76, 0x00]), 4); // lea rsi,[rsi+0]
-        assert_eq!(X86::padding_len(&[0x48, 0x8D, 0x77, 0x00]), 0); // lea rsi,[rdi+0]
-        assert_eq!(X86::padding_len(&[0x55]), 0);
-        assert_eq!(X86::padding_len(&[]), 0);
+        assert_eq!(X86::<64>::padding_len(&[0xCC, 0xCC, 0xCC, 0x55]), 3);
+        assert_eq!(X86::<64>::padding_len(&[0x00, 0x00, 0x55]), 2);
+        assert_eq!(X86::<64>::padding_len(&[0x90, 0x90]), 1);
+        assert_eq!(X86::<64>::padding_len(&[0x66, 0x90, 0x55]), 2);
+        assert_eq!(X86::<64>::padding_len(&[0x0F, 0x1F, 0x44, 0x00, 0x00, 0x55]), 5);
+        assert_eq!(X86::<64>::padding_len(&[0x66, 0x2E, 0x0F, 0x1F, 0x84, 0x00, 0, 0, 0, 0, 0x55]), 10);
+        assert_eq!(X86::<64>::padding_len(&[0x0F, 0x0B]), 2);
+        assert_eq!(X86::<64>::padding_len(&[0x48, 0x8D, 0x76, 0x00]), 4); // lea rsi,[rsi+0]
+        assert_eq!(X86::<64>::padding_len(&[0x48, 0x8D, 0x77, 0x00]), 0); // lea rsi,[rdi+0]
+        assert_eq!(X86::<64>::padding_len(&[0x55]), 0);
+        assert_eq!(X86::<64>::padding_len(&[]), 0);
     }
 
     #[test]
@@ -909,15 +1016,15 @@ mod tests {
         let mut bytes = vec![0x90, 0xFF, 0x25, 0x10, 0x00, 0x00, 0x00, 0xFF, 0x25];
         bytes.extend_from_slice(&(-0x100i32).to_le_bytes());
         let mut found = Vec::new();
-        X86::scan_slot_jumps(&bytes, 0x2000, 0, bytes.len(), &mut |at, slot| found.push((at, slot)));
+        X86::<64>::scan_slot_jumps(&bytes, 0x2000, 0, bytes.len(), &mut |at, slot| found.push((at, slot)));
         assert_eq!(found, [(1, 0x2017), (7, 0x200d - 0x100)]);
         found.clear();
-        X86::scan_slot_jumps(&bytes, 0x2000, 2, 8, &mut |at, slot| found.push((at, slot)));
+        X86::<64>::scan_slot_jumps(&bytes, 0x2000, 2, 8, &mut |at, slot| found.push((at, slot)));
         assert_eq!(found, [(7, 0x200d - 0x100)]);
         // endbr64; jmp [rip+0]
         let thunk = [0xF3, 0x0F, 0x1E, 0xFA, 0xFF, 0x25, 0, 0, 0, 0];
         found.clear();
-        X86::scan_slot_jumps(&thunk, 0x3000, 0, thunk.len(), &mut |at, slot| found.push((at, slot)));
+        X86::<64>::scan_slot_jumps(&thunk, 0x3000, 0, thunk.len(), &mut |at, slot| found.push((at, slot)));
         assert_eq!(found, [(4, 0x300a), (0, 0x300a)]);
     }
 
@@ -925,7 +1032,7 @@ mod tests {
     fn stack_ops() {
         use StackOp::*;
         let op = |bytes: &[u8]| {
-            let mut cursor = X86::cursor(bytes, 0x1000);
+            let mut cursor = X86::<64>::cursor(bytes, 0x1000);
             assert_eq!(cursor.step().len as usize, bytes.len(), "{bytes:02x?}");
             cursor.stack_op()
         };
@@ -945,8 +1052,8 @@ mod tests {
         assert_eq!(op(&[0x48, 0x89, 0xEC]), Some(FromFrame(0))); // mov rsp, rbp
         assert_eq!(op(&[0x48, 0x89, 0xE5]), Some(SetFrame(0))); // mov rbp, rsp
         assert_eq!(op(&[0x48, 0x8D, 0xAC, 0x24, 0x80, 0, 0, 0]), Some(SetFrame(0x80))); // lea rbp, [rsp+0x80]
-        assert_eq!(op(&[0xC9]), Some(Leave));
-        assert_eq!(op(&[0xC8, 0x20, 0x00, 0x00]), Some(Enter(0x20))); // enter 0x20, 0
+        assert_eq!(op(&[0xC9]), Some(Leave(8)));
+        assert_eq!(op(&[0xC8, 0x20, 0x00, 0x00]), Some(Enter { pushed: 8, allocated: 0x20 })); // enter 0x20, 0
         assert_eq!(op(&[0xC8, 0x20, 0x00, 0x01]), Some(Lost)); // enter 0x20, 1
         assert_eq!(op(&[0x48, 0x83, 0xE4, 0xF0]), Some(Lost)); // and rsp, -16
         assert_eq!(op(&[0x48, 0x29, 0xC4]), Some(Lost)); // sub rsp, rax
@@ -966,6 +1073,27 @@ mod tests {
         assert_eq!(op(&[0x4C, 0x89, 0xDC]), Some(FromScratch)); // mov rsp, r11
     }
 
+    #[test]
+    fn ia32_stack_ops() {
+        use StackOp::*;
+        let op = |bytes: &[u8]| {
+            let mut cursor = X86::<32>::cursor(bytes, 0x1000);
+            assert_eq!(cursor.step().len as usize, bytes.len(), "{bytes:02x?}");
+            cursor.stack_op()
+        };
+        assert_eq!(op(&[0x55]), Some(Grow(4))); // push ebp
+        assert_eq!(op(&[0x66, 0x55]), Some(Grow(2))); // push bp
+        assert_eq!(op(&[0x89, 0xe5]), Some(SetFrame(0))); // mov ebp,esp
+        assert_eq!(op(&[0x83, 0xec, 0x18]), Some(Grow(0x18))); // sub esp,0x18
+        assert_eq!(op(&[0x8d, 0x65, 0xf0]), Some(FromFrame(-16))); // lea esp,[ebp-16]
+        assert_eq!(op(&[0xc9]), Some(Leave(4)));
+        assert_eq!(op(&[0xc8, 0x20, 0x00, 0x00]), Some(Enter { pushed: 4, allocated: 0x20 }));
+        assert_eq!(op(&[0x87, 0xe5]), Some(LostFrame)); // xchg esp,ebp
+        assert_eq!(op(&[0xe8, 0, 0, 0, 0]), Some(Grow(4))); // call next
+        assert_eq!(op(&[0xe8, 1, 0, 0, 0]), Some(LostFrame)); // unknown callee cleanup
+        assert_eq!(op(&[0xff, 0xd0]), Some(LostFrame)); // call eax
+    }
+
     /// MSVC's epilogue through `r11`: the scratch register is set from the stack pointer and
     /// restores it; any write of `r11` in between (a call) is a clobber, but only after a set.
     #[test]
@@ -973,7 +1101,7 @@ mod tests {
         use StackOp::*;
         let ops = |code: &[&[u8]]| {
             let bytes: Vec<u8> = code.concat();
-            let mut cursor = X86::cursor(&bytes, 0x1000);
+            let mut cursor = X86::<64>::cursor(&bytes, 0x1000);
             cursor.seek(0);
             let mut out = Vec::new();
             for instr in code {
@@ -1018,8 +1146,19 @@ mod tests {
     }
 
     #[test]
+    fn ia32_block_effects() {
+        let effect = |bytes: &[u8], reg| X86::<32>::block_effect(bytes, 0x1000, reg, false);
+        assert_eq!(effect(&[0x89, 0xd8], 0), RegEffect::Set(RegFact::Unknown)); // mov eax,ebx
+        assert_eq!(effect(&[0x0f, 0xb6, 0xc8], 1), RegEffect::Set(RegFact::Zext(8))); // movzx ecx,al
+        assert_eq!(effect(&[0x40], 0), RegEffect::Set(RegFact::Unknown)); // inc eax
+        assert_eq!(effect(&[0xe8, 1, 0, 0, 0], 3), RegEffect::Set(RegFact::Unknown)); // PIC thunk may set EBX
+        assert_eq!(effect(&[0xe8, 0, 0, 0, 0], 3), RegEffect::Keep);
+        assert_eq!(effect(&[0xe8, 0, 0, 0, 0], 4), RegEffect::Set(RegFact::Unknown)); // ESP changes
+    }
+
+    #[test]
     fn block_effects() {
-        let effect = |bytes: &[u8], reg, win64| X86::block_effect(bytes, 0x1000, reg, win64);
+        let effect = |bytes: &[u8], reg, win64| X86::<64>::block_effect(bytes, 0x1000, reg, win64);
         // lea r13, [rip+0x100]
         let lea = [0x4C, 0x8D, 0x2D, 0x00, 0x01, 0x00, 0x00];
         assert_eq!(effect(&lea, 13, false), RegEffect::Set(RegFact::Const(0x1107)));

@@ -1,8 +1,8 @@
 #!/bin/bash
-# usage: selfcheck_all.sh [--quick] [--seeds N] [--jobs N] [--tiers "small bin big msvc"] [--log DIR] [FAST_DECOMP]
+# usage: selfcheck_all.sh [--quick] [--seeds N] [--jobs N] [--tiers "small bin big msvc"] [--arch x86|x86-64|all] [--log DIR] [FAST_DECOMP]
 #
 # The routine validity check, run after every change that is merged: `fast-decomp selfcheck` (every
-# checker on every function, docs/internals/PIPELINE.md "Verify mode") on every x86-64 binary of the
+# checker on every function, docs/internals/PIPELINE.md "Verify mode") on every x86 and x86-64 binary of the
 # corpus tiers small/, bin/ and big/ ($FD_CORPUS, default ./corpus of the checkout; see
 # docs/CONTRIBUTING.md for what the corpus holds), and, when the directory exists, on the
 # executables of msvc/*/ without their PDBs (`--no-debug`: as a stripped game would be). Prints one
@@ -17,7 +17,7 @@
 # sample of 20,000 functions of the two largest inputs, big/zig and big/bun (`selfcheck
 # --sample`), and everything else in full. --seeds N passes the number of random states per
 # checker (default 4), --jobs N the number of threads (default one per CPU); --tiers limits the
-# run to some tiers.
+# run to some tiers, and --arch selects one width (default: both).
 #
 # FAST_DECOMP defaults to target/release/fast-decomp of the checkout the script is in.
 set -uo pipefail
@@ -30,6 +30,7 @@ jobs=()
 bin=$here/target/release/fast-decomp
 quick=0
 tiers="small bin big"
+arch=all
 [ -d "$corpus/msvc" ] && tiers="$tiers msvc"
 seeds=()
 log=
@@ -40,6 +41,12 @@ while [ $# -gt 0 ]; do
         --jobs) jobs=(--jobs "$2"); shift ;;
         --log) log=$2; shift ;;
         --tiers) tiers=$2; shift ;;
+        --arch)
+            case $2 in
+                x86|x86-64|all) arch=$2 ;;
+                *) echo "selfcheck_all.sh: --arch expects x86, x86-64, or all" >&2; exit 2 ;;
+            esac
+            shift ;;
         -h|--help) sed -n '2,22p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
         -*) echo "selfcheck_all.sh: unknown option $1" >&2; exit 2 ;;
         *) bin=$1 ;;
@@ -59,21 +66,36 @@ if [ -z "$log" ]; then
 fi
 mkdir -p "$log"
 
-# Whether FILE is an x86-64 ELF or PE image: what fast-decomp decompiles.
-is_x86_64() {
-    local magic
-    magic=$(od -An -tx1 -N4 "$1" 2>/dev/null | tr -d ' \n')
-    case $magic in
-        7f454c46) [ "$(od -An -tx1 -j18 -N2 "$1" | tr -d ' \n')" = 3e00 ] ;;
+# The architecture of a supported ELF or PE image.
+x86_arch() {
+    local header machine pe optional
+    local -a pe_bytes
+    header=$(od -An -tx1 -N6 "$1" 2>/dev/null | tr -d ' \n')
+    case $header in
+        7f454c460101|7f454c460201)
+            machine=$(od -An -tx1 -j18 -N2 "$1" 2>/dev/null | tr -d ' \n')
+            case $header:$machine in
+                7f454c460101:0300) echo x86 ;;
+                7f454c460201:3e00) echo x86-64 ;;
+                *) return 1 ;;
+            esac ;;
         4d5a*)
-            local pe
-            pe=$(od -An -tu4 -j60 -N4 "$1" | tr -d ' ')
-            [ "$(od -An -tx1 -j$((pe + 4)) -N2 "$1" | tr -d ' \n')" = 6486 ] ;;
+            read -ra pe_bytes <<<"$(od -An -tu1 -j60 -N4 "$1" 2>/dev/null)"
+            (( ${#pe_bytes[@]} == 4 )) || return 1
+            pe=$((pe_bytes[0] | pe_bytes[1] << 8 | pe_bytes[2] << 16 | pe_bytes[3] << 24))
+            header=$(od -An -tx1 -j"$pe" -N6 "$1" 2>/dev/null | tr -d ' \n')
+            optional=$(od -An -tx1 -j"$((pe + 24))" -N2 "$1" 2>/dev/null | tr -d ' \n')
+            case $header:$optional in
+                504500004c01:0b01) echo x86 ;;
+                504500006486:0b02) echo x86-64 ;;
+                *) return 1 ;;
+            esac ;;
         *) return 1 ;;
     esac
 }
 
 status=0
+checked=0
 start=$(date +%s)
 for tier in $tiers; do
     files=("$corpus/$tier"/*)
@@ -84,7 +106,9 @@ for tier in $tiers; do
         debug=(--no-debug)
     fi
     for file in "${files[@]}"; do
-        [ -f "$file" ] && is_x86_64 "$file" || continue
+        [ -f "$file" ] && file_arch=$(x86_arch "$file") || continue
+        [[ $arch = all || $arch = "$file_arch" ]] || continue
+        checked=$((checked + 1))
         name=$tier/$(basename "$file")
         wrapper=("${wrap[@]}")
         [ "$tier" = big ] || [ "$tier" = msvc ] && wrapper=("${wrap_big[@]}")
@@ -112,5 +136,9 @@ for tier in $tiers; do
         fi
     done
 done
+if (( checked == 0 )); then
+    echo "selfcheck_all.sh: no $arch binaries in $corpus ($tiers)" >&2
+    exit 2
+fi
 echo "$( [ $status = 0 ] && echo PASS || echo FAIL ) all ($(($(date +%s) - start)) s; logs in $log)"
 exit $status

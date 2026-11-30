@@ -90,6 +90,7 @@ impl AstChecker {
             check_likely(input, &mut self.likely)?;
         }
         crate::lower(input, scratch);
+        check_return_pair(input, &scratch.ast)?;
         check_frame(&scratch.ast)?;
         crate::check_assigned(&scratch.ast, self.unreachable_reads, &mut self.assigned)?;
         let isa = input.func.isa();
@@ -170,6 +171,28 @@ impl AstChecker {
         }
         Ok(())
     }
+}
+
+/// The trace comparison uses the presentation's narrowed snapshots. Independently require
+/// every visible return to expose both words of a declared register pair.
+fn check_return_pair(input: &EmitInput<'_>, ast: &crate::Ast) -> Result<(), String> {
+    let Some(pair) = input.facts.result.and_then(|r| crate::lower::ia32_pair(input.abi, r.regs)) else {
+        return Ok(());
+    };
+    if input.options.raw {
+        return Ok(());
+    }
+    for effect in ast.effects.iter().filter(|e| e.kind == crate::EffectKind::Return) {
+        let args = ast.effect_args(effect);
+        let shown = ast.effect_shown(effect);
+        for reg in pair {
+            if !shown.iter().any(|&i| args.get(i as usize).is_some_and(|a| a.reg == reg)) {
+                let name = input.func.isa().reg_name(reg);
+                return Err(format!("register pair at {:#x}: return is missing {name}", effect.va.0));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// A `likely` fact may change names, types and the shape of a declaration, never the computation
@@ -574,7 +597,7 @@ fn with_proven<R>(
                     unset: &[],
                     removable_stores: &[],
                     narrow_likely: &[],
-                    vcall: None,
+                    vcall: fact.vcall.filter(|v| matches!(v, crate::VcallFact::StackReceiver { .. })),
                     this_cast: None,
                     likely: false,
                     open: false,
@@ -585,9 +608,8 @@ fn with_proven<R>(
             }
         })
         .collect();
-    // A likely result (`void`, a register, a width): the ABI's first integer and first vector
-    // result registers returned whole (the choice the analysis makes; a second result register,
-    // `rdx` of a pair, is a limit of the result model: INTERFACE.md section 8).
+    // A likely scalar result: the ABI's first integer and vector result registers, whole.
+    // A register pair has no narrow type to withdraw; both words must keep their place.
     let mut first = [fd_ir::RegId(0); 2];
     let mut n = 0;
     for &reg in [input.abi.int_results.first(), input.abi.vec_results.first()].into_iter().flatten() {
@@ -595,6 +617,9 @@ fn with_proven<R>(
         n += 1;
     }
     let result = match facts.result {
+        Some(r) if crate::lower::ia32_pair(input.abi, r.regs).is_some() => {
+            Some(crate::ResultFact { likely: false, ..r })
+        }
         Some(r) if r.likely && select.is_none_or(|s| s.1) => {
             Some(crate::ResultFact { regs: &first[..n], ty: None, bits: 0, likely: false })
         }
@@ -652,7 +677,7 @@ pub fn check_frame(ast: &crate::Ast) -> Result<(), String> {
         }
     }
     for node in ast.stmts.iter() {
-        if let Stmt::Store { addr, value } = node.stmt {
+        if let Stmt::Store { addr, value } | Stmt::StoreCheckedIf { addr, value, .. } = node.stmt {
             inside(addr, ast.ty(value).bytes())?;
         }
     }

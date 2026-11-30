@@ -4,19 +4,19 @@
 //! seccomp filter and stops; from then on it never runs its own code again. The parent unmaps the
 //! child's whole inherited address space, maps the test's regions (shared with the parent through
 //! a memfd, so memory is exchanged without system calls) and, per run, installs the registers,
-//! single-steps and reads the registers back.
+//! single-steps and reads the registers back. IA-32 steps load Linux's flat compat segment
+//! selectors; harness operations still use the original 64-bit selectors and high page.
 
 use std::cell::Cell;
 use std::marker::PhantomData;
 use std::time::{Duration, Instant};
 
-use iced_x86::Mnemonic;
+use iced_x86::{Decoder, DecoderOptions, Mnemonic};
 use libc::{c_int, c_long, c_void, pid_t};
 
-use super::{Error, Fault, Outcome, Signal};
-use crate::mem::{HARNESS_PAGE, MemChange, Memory, PAGE_SIZE, Perm, USER_MAX, diff_bytes};
+use super::{Error, Fault, Mode, Outcome, Signal};
+use crate::mem::{HARNESS_PAGE, MapError, MemChange, Memory, PAGE_SIZE, Perm, USER_MAX, diff_bytes};
 use crate::state::{CpuState, flag};
-use crate::x86;
 
 pub const SUPPORTED: bool = true;
 
@@ -25,6 +25,11 @@ pub const SUPPORTED: bool = true;
 const ARENA_SIZE: usize = 64 << 20;
 /// A stop that takes longer than this is a hang: the child is killed.
 const STEP_TIMEOUT: Duration = Duration::from_secs(5);
+
+// Linux x86-64 GDT: __USER32_CS (CS.D = 1, CS.L = 0) and __USER_DS (flat 32-bit data).
+const USER32_CS: u64 = 0x23;
+const USER_DS: u64 = 0x2B;
+const IA32_LIMIT: u64 = 1 << 32;
 
 /// Contents of the harness page: `syscall; int3` (the filter only lets through system calls
 /// issued by this `syscall`), then `popfq; int3` and the flags image it pops.
@@ -184,6 +189,7 @@ impl Drop for Child {
 }
 
 pub struct Runner {
+    mode: Mode,
     arena: Arena,
     child: Option<Child>,
     xlayout: Option<XLayout>,
@@ -634,7 +640,48 @@ fn probe_xlayout(child: &Child) -> Result<XLayout, Error> {
     Ok(XLayout { size, ymm_hi, mxcsr_mask })
 }
 
-fn pack_regs(template: &libc::user_regs_struct, s: &CpuState) -> libc::user_regs_struct {
+impl Mode {
+    fn bitness(self) -> u32 {
+        match self {
+            Self::X64 => 64,
+            Self::Ia32 => 32,
+        }
+    }
+
+    fn address(self, addr: u64) -> u64 {
+        match self {
+            Self::X64 => addr,
+            Self::Ia32 => u64::from(addr as u32),
+        }
+    }
+}
+
+fn prepare_ia32_state(state: &CpuState, mem: &Memory) -> Result<CpuState, Error> {
+    if state.rip >= IA32_LIMIT {
+        return Err(Error::BadState("EIP outside the 32-bit address range".into()));
+    }
+    if state.fs_base != 0 || state.gs_base != 0 {
+        return Err(Error::BadState("IA-32 requires flat FS/GS segments".into()));
+    }
+    if let Some(r) = mem.regions().iter().find(|r| r.end() > IA32_LIMIT) {
+        return Err(MapError::OutOfRange { addr: r.addr, len: r.data.len() as u64 }.into());
+    }
+    let mut state = state.clone();
+    normalize_ia32(&mut state);
+    Ok(state)
+}
+
+fn normalize_ia32(state: &mut CpuState) {
+    for reg in &mut state.gpr[..8] {
+        *reg = u64::from(*reg as u32);
+    }
+    state.gpr[8..].fill(0);
+    state.rip = Mode::Ia32.address(state.rip);
+    state.xmm[8..].fill(0);
+    state.ymm_hi[8..].fill(0);
+}
+
+fn pack_regs(mode: Mode, template: &libc::user_regs_struct, s: &CpuState) -> libc::user_regs_struct {
     let mut r = *template;
     [r.rax, r.rcx, r.rdx, r.rbx, r.rsp, r.rbp, r.rsi, r.rdi] =
         [s.gpr[0], s.gpr[1], s.gpr[2], s.gpr[3], s.gpr[4], s.gpr[5], s.gpr[6], s.gpr[7]];
@@ -645,6 +692,10 @@ fn pack_regs(template: &libc::user_regs_struct, s: &CpuState) -> libc::user_regs
     r.fs_base = s.fs_base;
     r.gs_base = s.gs_base;
     r.orig_rax = u64::MAX;
+    if mode == Mode::Ia32 {
+        r.cs = USER32_CS;
+        [r.ss, r.ds, r.es, r.fs, r.gs] = [USER_DS; 5];
+    }
     r
 }
 
@@ -728,8 +779,9 @@ fn classify(sig: c_int, info: &libc::siginfo_t) -> Fault {
 }
 
 impl Runner {
-    pub fn new() -> Result<Self, Error> {
+    pub fn new(mode: Mode) -> Result<Self, Error> {
         let mut runner = Self {
+            mode,
             arena: Arena::new()?,
             child: None,
             xlayout: None,
@@ -778,6 +830,13 @@ impl Runner {
         max_steps: u32,
         until_rip_leaves: bool,
     ) -> Result<(Outcome, u32), Error> {
+        let compat_state;
+        let state = if self.mode == Mode::Ia32 {
+            compat_state = prepare_ia32_state(state, mem)?;
+            &compat_state
+        } else {
+            state
+        };
         self.ensure_child()?;
         let result = self.run_in_child(state, mem, max_steps, until_rip_leaves);
         // After a harness failure the child's condition is unknown: start over next time. A
@@ -816,7 +875,7 @@ impl Runner {
         for (m, r) in mappings.iter().zip(mem.regions()) {
             self.arena.bytes_mut(m.offset, r.data.len()).copy_from_slice(&r.data);
         }
-        child.set_regs(&pack_regs(&child.template, state))?;
+        child.set_regs(&pack_regs(self.mode, &child.template, state))?;
         pack_xstate(&mut self.xbuf, layout, state);
         child.set_xstate(&self.xbuf)?;
 
@@ -826,6 +885,9 @@ impl Runner {
             steps += 1;
             let info = child.siginfo()?;
             let regs = child.get_regs()?;
+            if self.mode == Mode::Ia32 && regs.cs != USER32_CS {
+                return Err(Error::ChildLost("test left IA-32 compatibility mode".into()));
+            }
             if !(sig == libc::SIGTRAP && info.si_code == libc::TRAP_TRACE) {
                 let mut fault = classify(sig, &info);
                 if child.drain_pending_signals()? {
@@ -833,7 +895,7 @@ impl Runner {
                 }
                 break (regs, Some(fault));
             }
-            if !until_rip_leaves || regs.rip != state.rip || steps >= max_steps {
+            if !until_rip_leaves || self.mode.address(regs.rip) != state.rip || steps >= max_steps {
                 break (regs, None);
             }
         };
@@ -841,7 +903,7 @@ impl Runner {
             child.reset_id_flag()?;
         }
         if fault.is_none() && steps == 1 {
-            hide_trap_flag(&mut self.arena, &mappings, state, mem, regs.rsp);
+            hide_trap_flag(self.mode, &mut self.arena, &mappings, state, mem, self.mode.address(regs.rsp));
         }
 
         let mut end = state.clone();
@@ -851,6 +913,9 @@ impl Runner {
             return Err(Error::ChildLost(format!("XSAVE image changed size ({got} bytes)")));
         }
         unpack_xstate(&self.xbuf, layout, &mut end);
+        if self.mode == Mode::Ia32 {
+            normalize_ia32(&mut end);
+        }
 
         let mut changes: Vec<MemChange> = Vec::new();
         for (m, r) in mappings.iter().zip(mem.regions()) {
@@ -872,7 +937,14 @@ impl Runner {
 /// `pushf` stores RFLAGS while the harness has TF set for the single step, so the stored image
 /// has TF set, which it would not have in normal execution. Clears that bit in the image the
 /// completed `pushf` at `state.rip` left at `rsp`.
-fn hide_trap_flag(arena: &mut Arena, mappings: &[Mapping], state: &CpuState, mem: &Memory, rsp: u64) {
+fn hide_trap_flag(
+    mode: Mode,
+    arena: &mut Arena,
+    mappings: &[Mapping],
+    state: &CpuState,
+    mem: &Memory,
+    rsp: u64,
+) {
     const PUSHF: u8 = 0x9C;
     let Some(region) = mem.region_at(state.rip) else { return };
     let code = &region.data[(state.rip - region.addr) as usize..];
@@ -881,7 +953,8 @@ fn hide_trap_flag(arena: &mut Arena, mappings: &[Mapping], state: &CpuState, mem
     if !code.contains(&PUSHF) {
         return;
     }
-    if !matches!(x86::decode(code, state.rip).mnemonic(), Mnemonic::Pushf | Mnemonic::Pushfq) {
+    let instruction = Decoder::with_ip(mode.bitness(), code, state.rip, DecoderOptions::NONE).decode();
+    if !matches!(instruction.mnemonic(), Mnemonic::Pushf | Mnemonic::Pushfd | Mnemonic::Pushfq) {
         return;
     }
     // TF is bit 8: bit 0 of the image's second byte.
@@ -908,7 +981,7 @@ mod tests {
 
     #[test]
     fn dropping_the_runner_kills_and_reaps_the_child() {
-        let runner = Runner::new().unwrap();
+        let runner = Runner::new(Mode::X64).unwrap();
         let pid = runner.child.as_ref().unwrap().pid;
         assert!(alive(pid));
         drop(runner);
@@ -917,7 +990,7 @@ mod tests {
 
     #[test]
     fn a_child_killed_from_outside_is_replaced() {
-        let mut runner = Runner::new().unwrap();
+        let mut runner = Runner::new(Mode::X64).unwrap();
         let (state, mem) = nop();
         assert!(runner.run(&state, &mem, 1, false).is_ok());
         let pid = runner.child.as_ref().unwrap().pid;

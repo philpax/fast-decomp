@@ -25,6 +25,7 @@
 
 use fd_data::{View, Word};
 use rustc_hash::FxHashMap;
+pub mod pe32;
 
 /// Bases a type may list; more is taken for garbage.
 pub const MAX_BASES: u32 = 4096;

@@ -183,6 +183,7 @@ impl Walker<'_, '_> {
                 self.access(args[0], RefKinds::WRITE, func.ty(args[1]).bits());
                 self.value(args[1], RefKinds::STORED);
             }
+            Op::StoreCheckedIf => self.access(args[0], RefKinds::WRITE, 32),
             op @ (Op::Call | Op::TailCall) => {
                 let kind = if op == Op::Call { RefKinds::CALL } else { RefKinds::TAIL };
                 if let Some(target) = self.constant(args[0])

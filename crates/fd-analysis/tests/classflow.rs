@@ -421,3 +421,38 @@ fn an_object_of_the_frame_is_an_object() {
         t.flow
     );
 }
+
+#[test]
+fn storecheckedif_invalidates_the_exact_reaching_vptr() {
+    for (checked, exact) in [
+        ("", Some(0x9000)),
+        ("storecheckedif v1, v3, v4", None),
+        ("storecheckedif v11, v3, v4", Some(0x9000)),
+    ] {
+        let t = run(
+            &format!(
+                "
+        b0:
+          v0:64 = entryreg rsp
+          v1:64 = entryreg rdi
+          v2:64 = const 0x9000
+          v3:32 = const 0
+          v4:1 = const 0
+          v10:64 = const 8
+          v11:64 = add v1, v10
+          store v1, v2
+          {checked}
+          v5:64 = load v1
+          v6:64 = load v5
+          v7 = call v6 [rdi=v1, rsp=v0] -> {{}}
+          v8:64 = const 8
+          v9:64 = add v0, v8
+          return [rsp=v9]
+            "
+            ),
+            None,
+            &[],
+        );
+        assert_eq!(t.vcalls[0].exact, exact);
+    }
+}

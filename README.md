@@ -1,11 +1,12 @@
 # fast-decomp
 
-fast-decomp is a static decompiler for x86-64 programs, written in Rust. It turns every function
+fast-decomp is a static decompiler for x86 and x86-64 programs, written in Rust. It turns every function
 of a PE or ELF executable into C-like pseudocode, fast enough for whole games (the 137,813
 functions of the Godot editor in 23 seconds on 6 cores), so that an AI agent or a person can
 read, search and annotate the program.
 
-**Status:** experimental. Input: x86-64 code from MSVC, gcc, clang and mingw.
+**Status:** experimental. Input includes x86 and x86-64 Windows PE and little-endian ELF.
+IA-32 support focuses on compiler-generated integer and pointer code, stack frames, and common SSE instructions.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/benchmark-speed-dark.svg">
@@ -230,7 +231,11 @@ decompiler thread on OpenTTD. Method, caveats and every other measure:
 
 ## Limits
 
-- x86-64 only. x87, MMX and AVX-512 instructions are explicit `__unknown(...)` effects.
+- x87 arithmetic, MMX and AVX-512 are explicit `__unknown(...)` effects. IA-32 supports the
+  no-wait x87 control and status reads `FNSTCW m16` and `FNSTSW AX`.
+- IA-32 assumes flat user-mode addressing with FS/GS bases. Specialized conventions, C++
+  recovery, and debug metadata support are limited. Windows calls with unknown cleanup keep
+  their stack effects explicit.
 - Pseudocode, not source that recompiles.
 - C++ exception handlers are separate functions, not `try`/`catch` in their parent.
 - The class behind a virtual call is known for about a quarter of the call sites of a large

@@ -9,7 +9,7 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use fd_emit::{AddressKind, EmitOptions, EmitScratch, Facts, Names, NoNames, PRELUDE};
+use fd_emit::{AddressKind, EmitOptions, EmitScratch, Facts, Names, NoNames, PRELUDE, PRELUDE_IA32};
 use fd_ir::test_isa::{ABI, ISA, R0};
 use fd_ir::{
     Builder, EventKind, Form, Function, HashOracle, IntCC, Interp, Memory, Op, RegState, Trace, Ty, Va,
@@ -26,10 +26,10 @@ fn gcc_available() -> bool {
     Command::new("gcc").arg("--version").output().is_ok_and(|out| out.status.success())
 }
 
-fn scratch_dir(name: &str) -> PathBuf {
+fn scratch_dir(name: &str, prelude: &str) -> PathBuf {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
     std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join("fd_prelude.h"), PRELUDE).unwrap();
+    std::fs::write(dir.join("fd_prelude.h"), prelude).unwrap();
     dir
 }
 
@@ -158,7 +158,7 @@ fn run_compiled(name: &str, funcs: &[Function], floats: bool) {
         println!("gcc not found: skipping the compiled-C comparison");
         return;
     }
-    let dir = scratch_dir(name);
+    let dir = scratch_dir(name, PRELUDE);
     let mut source = String::from("#include <stdio.h>\n#include \"fd_prelude.h\"\n\n");
     // One small driver function per function: one huge `main` makes gcc slow and greedy.
     let mut drivers = String::new();
@@ -498,7 +498,7 @@ fn integer_programs_compile() {
         println!("gcc not found: skipping the C syntax check");
         return;
     }
-    let dir = scratch_dir("int_programs");
+    let dir = scratch_dir("int_programs", PRELUDE);
     let mut scratch = EmitScratch::new();
     let mut source = String::from("#include \"fd_prelude.h\"\n");
     let mut body = String::new();
@@ -839,7 +839,7 @@ fn run_memory(name: &str, funcs: &[Function]) {
         println!("gcc not found: skipping the compiled-C memory comparison");
         return;
     }
-    let dir = scratch_dir(name);
+    let dir = scratch_dir(name, PRELUDE);
     let mut source = String::from(
         "#define _GNU_SOURCE\n#include <stdio.h>\n#include <stdlib.h>\n#include <sys/mman.h>\n#include \"fd_prelude.h\"\n\n",
     );
@@ -954,4 +954,165 @@ fn run_memory(name: &str, funcs: &[Function]) {
 #[test]
 fn memory_programs_compute_what_the_ir_computes() {
     run_memory("memory_programs", &random_functions(150, &GenOptions::MEMORY, 97_000));
+}
+
+#[test]
+fn storecheckedif_compiles_as_one_ia32_prelude_primitive() {
+    let primitive = "__store_checked_if32(";
+    assert!(!PRELUDE.contains(primitive));
+    assert!(PRELUDE_IA32.contains(primitive));
+    if !gcc_available() {
+        println!("gcc not found: skipping the C syntax check");
+        return;
+    }
+    let func = fd_ir::parse(
+        "func @0x1000 isa=x86 form=ssa {
+        b0:
+          v0:32 = entryreg esp
+          v1:32 = const 0xfffffff8
+          v2:32 = add v0, v1
+          v3:32 = entryreg eax
+          v4:1 = entryreg zf
+          storecheckedif v2, v3, v4
+          v5:32 = load v2
+          return [eax=v5]
+        }",
+        &fd_x86::ISA32,
+    )
+    .unwrap();
+    fd_ir::verify(&func).unwrap();
+    let prepared = prepare(func);
+    let facts = Facts::default();
+    let input = prepared.input(&fd_x86::WIN32, &facts, &NoNames, EmitOptions::default());
+    let mut scratch = EmitScratch::new();
+    let mut out = String::new();
+    fd_emit::emit(&input, &mut out, &mut scratch);
+    fd_emit::check_frame(&scratch.ast).unwrap();
+    assert_eq!(out.matches(primitive).count(), 1, "{out}");
+    assert!(out.contains("&local_8"), "{out}");
+    let dir = scratch_dir("storecheckedif", PRELUDE_IA32);
+    std::fs::write(dir.join("checked.c"), format!("#include \"fd_prelude.h\"\n{out}")).unwrap();
+    gcc(&dir, &[GCC_FLAGS, &["-fsyntax-only", "-Werror", "checked.c"]].concat()).unwrap();
+}
+
+#[test]
+fn ia32_x87mulm32_compiles_against_only_the_ia32_prelude() {
+    ia32_x87_m32_compiles("x87mulm32", "__x87_mul_m32(");
+}
+
+#[test]
+fn ia32_x87addm32_compiles_against_only_the_ia32_prelude() {
+    ia32_x87_m32_compiles("x87addm32", "__x87_add_m32(");
+}
+
+fn ia32_x87_m32_compiles(op: &str, helper: &str) {
+    assert!(!PRELUDE.contains(helper));
+    assert!(PRELUDE_IA32.contains(helper));
+    if !gcc_available() {
+        println!("gcc not found: skipping the C syntax check");
+        return;
+    }
+    let func = fd_ir::parse(
+        &format!(
+            "func @0x1000 isa=x86 form=ssa {{
+        b0:
+          v0:80 = entryreg fpr0
+          v1:32 = entryreg ecx
+          v2:17 = const 0x37f
+          v3:128 = {op} v0, v1, v2
+          v4:32 = trunc v3
+          return [eax=v4]
+        }}"
+        ),
+        &fd_x86::ISA32,
+    )
+    .unwrap();
+    fd_ir::verify(&func).unwrap();
+    let prepared = prepare(func);
+    let facts = Facts::default();
+    let input = prepared.input(&fd_x86::WIN32, &facts, &NoNames, EmitOptions::default());
+    let mut scratch = EmitScratch::new();
+    let mut out = String::new();
+    fd_emit::emit(&input, &mut out, &mut scratch);
+    assert_eq!(out.matches(helper).count(), 1, "{out}");
+    let dir = scratch_dir(op, PRELUDE_IA32);
+    std::fs::write(dir.join("arithmetic.c"), format!("#include \"fd_prelude.h\"\n{out}")).unwrap();
+    gcc(&dir, &[GCC_FLAGS, &["-fsyntax-only", "-Werror", "arithmetic.c"]].concat()).unwrap();
+}
+
+#[test]
+fn ia32_fstp_m32_emits_one_conversion_and_one_ordered_checked_store() {
+    if !gcc_available() {
+        println!("gcc not found: skipping the C syntax check");
+        return;
+    }
+    use fd_core::{BlockEnd, FuncGraph, FuncGraphBuilder};
+    use fd_ir::{Event, TrapKind, Value};
+    use fd_x86::{CodeSlice, ISA32, LiftOptions, LiftScratch, Mode, WIN32, lift_mode, regs};
+
+    let entry = Va(0x1000);
+    // The FSTP/FLD pair at 0x00b05d00 followed by a fixture RET.
+    let bytes = [0xd9, 0x5c, 0x24, 8, 0xd9, 0x44, 0x24, 8, 0xc3];
+    let mut builder = FuncGraphBuilder::new();
+    builder.begin(entry);
+    builder.block(entry, Va(entry.0 + bytes.len() as u64), BlockEnd::Return);
+    let mut graph = FuncGraph::new();
+    builder.finish(&mut graph).unwrap();
+    let mut func = Function::new(&ISA32);
+    let mut lift = LiftScratch::new();
+    let code = CodeSlice { base: entry, bytes: &bytes };
+    lift_mode(Mode::Ia32, &graph, &code, &WIN32, &LiftOptions::default(), &mut func, &mut lift);
+    fd_ir::verify(&func).unwrap();
+    fd_opt::optimize(&mut func, &mut fd_opt::OptScratch::new());
+    fd_ir::verify(&func).unwrap();
+    let prepared = prepare(func);
+    let facts = Facts::default();
+    let input = prepared.input(&WIN32, &facts, &NoNames, EmitOptions::default());
+    let mut scratch = EmitScratch::new();
+    let mut out = String::new();
+    fd_emit::emit(&input, &mut out, &mut scratch);
+    fd_emit::check_frame(&scratch.ast).unwrap();
+    fd_emit::check_ast(&input, support::SEEDS).unwrap();
+    let conversion = "__x87_store_m32(";
+    let checked_store = "__store_checked_if32(";
+    assert_eq!(out.matches(conversion).count(), 1, "{out}");
+    assert_eq!(out.matches(checked_store).count(), 1, "{out}");
+    assert!(out.find("__trap(\"mf\")").unwrap() < out.find(conversion).unwrap(), "{out}");
+    assert!(out.find(conversion).unwrap() < out.find(checked_store).unwrap(), "{out}");
+    assert!(!PRELUDE.contains(conversion));
+
+    // Just above a binary32 midpoint. Its store (and pop) commit even with precision unmasked;
+    // the following FLD traps before it can load the narrowed value.
+    let mut state = RegState::zeroed(&ISA32);
+    state.set_u64(regs::RSP, 0x8000);
+    state.set_u64(regs::FPCW, 0x035f);
+    state.set_u64(regs::FPSW, 7 << 11);
+    state.set_u64(regs::FPTW, 0x3fff); // Physical R7 is the only occupied slot.
+    state.set(regs::fpr(7), Value::from_u128(Ty::bits_of(80), 0x3fff_8000_0080_0000_0001));
+    let mut trace = Trace::new();
+    fd_emit::AstInterp::new().run(
+        &scratch.ast,
+        &ISA32,
+        WIN32.sp,
+        &state,
+        &mut Memory::new(0),
+        &mut HashOracle::new(0),
+        200,
+        &mut trace,
+    );
+    assert_eq!(
+        trace.events,
+        [
+            Event { va: entry, kind: EventKind::WriteCheck { addr: 0x8008, len: 4 } },
+            Event {
+                va: entry,
+                kind: EventKind::Store { addr: 0x8008, value: Value::new(Ty::I32, 0x3f80_0001) }
+            },
+            Event { va: Va(entry.0 + 4), kind: EventKind::Trap(TrapKind::X87FloatingPoint) },
+        ]
+    );
+
+    let dir = scratch_dir("ia32_fstp_m32", PRELUDE_IA32);
+    std::fs::write(dir.join("fstp.c"), format!("#include \"fd_prelude.h\"\n{out}")).unwrap();
+    gcc(&dir, &[GCC_FLAGS, &["-fsyntax-only", "-Werror", "fstp.c"]].concat()).unwrap();
 }

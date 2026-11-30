@@ -69,6 +69,7 @@ pub(crate) struct Exits {
     /// Callee-saved registers some exit reloads from an unpromoted saved-register slot
     /// (`ExitFrame::restored`): preserved by premises P1 and P8(b), not by proof.
     pub(crate) restored: RegSet,
+    pub(crate) stack_dependent_writes: RegSet,
 }
 
 /// Largest number of values `kind_of` walks through block parameters.
@@ -127,6 +128,55 @@ pub(crate) fn kind_of(
         // A parameter cycle with no leaf (unreachable in practice): nothing is known.
         (false, false) => Kind::Value,
     }
+}
+
+/// A direct return load from an IA-32 stack address that may depend on a call's unknown ESP.
+/// This is an explanation for retaining an output, not proof of where the load came from.
+fn stack_dependent_load(func: &Function, cfg: &Cfg, sp: RegId, value: Inst, walk: &mut Walk) -> bool {
+    if func.op(value) != Op::Load {
+        return false;
+    }
+    walk.visited.clear();
+    walk.stack.clear();
+    walk.stack.push(func.args(value)[0]);
+    let mut depends = false;
+    while let Some(v) = walk.stack.pop() {
+        if walk.visited.contains(&v) {
+            continue;
+        }
+        if walk.visited.len() >= WALK_LIMIT {
+            return false;
+        }
+        walk.visited.push(v);
+        let data = func.inst(v);
+        match data.op {
+            Op::EntryReg if data.reg() == sp => {}
+            Op::CallDef if data.reg() == sp => depends = true,
+            Op::Add | Op::Sub if data.lane().bits() == 0 => {
+                let args = func.args(v);
+                if func.const_u64(args[1]).is_some() {
+                    walk.stack.push(args[0]);
+                } else if data.op == Op::Add && func.const_u64(args[0]).is_some() {
+                    walk.stack.push(args[1]);
+                } else {
+                    return false;
+                }
+            }
+            Op::Param => {
+                let Some(block) = func.inst_block(v) else { return false };
+                let Some(index) = func.block_params(block).position(|p| p == v) else { return false };
+                for (&pred, &edge) in cfg.preds(block).iter().zip(cfg.pred_edges(block)) {
+                    if !cfg.is_reachable(pred) {
+                        continue;
+                    }
+                    let Some(&arg) = func.edge_args(edge).get(index) else { return false };
+                    walk.stack.push(arg);
+                }
+            }
+            _ => return false,
+        }
+    }
+    depends
 }
 
 /// The registers whose exit state the summary decides: every register a call may change and
@@ -214,6 +264,8 @@ pub(crate) fn classify(
     let unwritten = ctx.written.map_or(RegSet::EMPTY, |w| tracked.difference(w));
     // Per register: seen at some exit as each kind; `Entry` at every exit.
     let mut seen = Seen { all_entry: tracked, value_everywhere: tracked, ..Seen::default() };
+    let mut stack_dependent_writes = RegSet::EMPTY;
+    let mut other_changes = RegSet::EMPTY;
     // `FrameInfo::exits` lists the exits in the order this walk meets them, mostly: a cursor
     // makes the lookup linear in the usual case.
     let mut exit_cursor = 0;
@@ -264,6 +316,18 @@ pub(crate) fn classify(
                 visible(&mut forwarded)
             };
             seen.record(reg, kind, forwarded);
+            if func.isa().ptr_bits == 32 && abi.callee_saved.contains(reg) && kind != Kind::Entry {
+                if !exit.tail
+                    && kind == Kind::Value
+                    && reads.iter().position(|&r| r == reg).is_some_and(|i| {
+                        stack_dependent_load(func, cfg, abi.sp, args[head + i], &mut scratch.walk)
+                    })
+                {
+                    stack_dependent_writes.insert(reg);
+                } else {
+                    other_changes.insert(reg);
+                }
+            }
         }
     }
     let Seen { all_entry, any_value, any_unknown, any_clobber, any_void, value_everywhere, forwarded } = seen;
@@ -309,6 +373,7 @@ pub(crate) fn classify(
     writes = writes.union(untracked.intersection(dflt_writes));
     clobbers = clobbers.union(untracked.difference(dflt_writes));
     out.writes = writes;
+    out.stack_dependent_writes = stack_dependent_writes.difference(other_changes);
     out.clobbers = clobbers.difference(writes);
     out.value_everywhere = value_everywhere;
     out.void_somewhere = any_void;

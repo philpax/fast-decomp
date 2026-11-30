@@ -86,6 +86,9 @@ pub struct StringNames {
 impl StringNames {
     /// Scans the program (on the current rayon pool) and applies the rules.
     pub fn build(input: &Input<'_>) -> StringNames {
+        if input.view.arch() != fd_image::Arch::X86_64 {
+            return StringNames::default();
+        }
         let clock = Instant::now();
         let paths = scan::PathRuns::find(input.view, input.runs);
         let candidates = scan::prescan(input.view, input.program, &paths);

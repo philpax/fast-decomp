@@ -10,9 +10,11 @@ use std::fmt;
 
 use fd_core::Va;
 use fd_discover::{FuncId, Program};
-use fd_image::{Format, Image, Import, SymbolKind};
+use fd_image::{Format, Image, Import, SectionKind, SymbolKind};
 use fd_names::debug::{DebugFunction, DebugInfo, DebugSource};
 use fd_names::{Demangler, Kind, Scheme};
+
+use fd_x86::Mode;
 
 use crate::cnames::{is_reserved, unreserved, usable};
 
@@ -173,6 +175,7 @@ const NONE: u32 = u32::MAX;
 #[derive(Clone, Debug, Default)]
 pub(crate) struct NameTable {
     text: String,
+    ia32: bool,
     /// Every distinct raw name, in the order they were collected.
     records: Vec<Record>,
     /// Raw name hash → its record; `collisions` has the other records of a hash.
@@ -253,6 +256,10 @@ impl Params {
 }
 
 impl NameTable {
+    fn mode(&self) -> Mode {
+        if self.ia32 { Mode::Ia32 } else { Mode::Long }
+    }
+
     fn str(&self, span: Span) -> &str {
         self.text.get(span.start as usize..(span.start + span.len) as usize).unwrap_or("")
     }
@@ -342,6 +349,7 @@ impl NameTable {
         let raw: Vec<&str> = all.filter(|n| !n.is_empty() && seen.insert(n)).collect();
         drop(seen);
         let (mut table, params) = NameTable::demangle_all(&raw, format, pool);
+        table.ia32 = image.arch() == fd_image::Arch::X86;
         let mut taken = table.assign_identifiers(&params, format, pool);
         // Raw name → record, by hash (queries use it too).
         table.index(&raw);
@@ -401,11 +409,11 @@ impl NameTable {
                     Some(kind) => kind,
                     None => continue,
                 };
-                let mut candidate = unreserved(std::mem::take(&mut ident));
+                let mut candidate = unreserved(std::mem::take(&mut ident), self.mode());
                 if !self.taken.insert(hash_str(&candidate)) {
                     let mut k = 2;
                     loop {
-                        let next = unreserved(format!("{candidate}_{k}"));
+                        let next = unreserved(format!("{candidate}_{k}"), self.mode());
                         if self.taken.insert(hash_str(&next)) {
                             candidate = next;
                             break;
@@ -459,11 +467,11 @@ impl NameTable {
                 continue;
             };
             fd_names::from_qualified(&display, &mut ident, &mut tmp);
-            let mut candidate = unreserved(std::mem::take(&mut ident));
+            let mut candidate = unreserved(std::mem::take(&mut ident), self.mode());
             if !self.taken.insert(hash_str(&candidate)) {
                 let mut k = 2;
                 loop {
-                    let next = unreserved(format!("{candidate}_{k}"));
+                    let next = unreserved(format!("{candidate}_{k}"), self.mode());
                     if self.taken.insert(hash_str(&next)) {
                         candidate = next;
                         break;
@@ -514,11 +522,11 @@ impl NameTable {
             if ident.is_empty() || ident.starts_with(|c: char| c.is_ascii_digit()) {
                 ident.insert(0, '_');
             }
-            let mut candidate = unreserved(ident);
-            if !usable(&candidate) || !self.taken.insert(hash_str(&candidate)) {
+            let mut candidate = unreserved(ident, self.mode());
+            if !usable(&candidate, self.mode()) || !self.taken.insert(hash_str(&candidate)) {
                 let mut k = 2;
                 loop {
-                    let next = unreserved(format!("{candidate}_{k}"));
+                    let next = unreserved(format!("{candidate}_{k}"), self.mode());
                     if self.taken.insert(hash_str(&next)) {
                         candidate = next;
                         break;
@@ -609,7 +617,7 @@ impl NameTable {
         let mut next = spelled.into_iter();
         let mut spell = |this: &mut NameTable, _display: &str, line: u32| -> Span {
             let wanted = next.next().unwrap_or_default();
-            let mut candidate = unreserved(wanted.clone());
+            let mut candidate = unreserved(wanted.clone(), this.mode());
             if candidate != wanted {
                 this.user_issues.push((
                     line,
@@ -620,7 +628,7 @@ impl NameTable {
                 let base = candidate.clone();
                 let mut k = 2;
                 loop {
-                    let next = unreserved(format!("{base}_{k}"));
+                    let next = unreserved(format!("{base}_{k}"), this.mode());
                     if this.taken.insert(hash_str(&next)) {
                         candidate = next;
                         break;
@@ -762,10 +770,11 @@ impl NameTable {
                     let c = fd_names::canonical(raw, format);
                     let offset = c.as_ptr() as usize - raw.as_ptr() as usize;
                     let canon = Span { start: r.raw.start + offset as u32, len: c.len() as u32 };
-                    let fixed = r.scheme == Scheme::Plain && usable(c);
+                    let fixed = r.scheme == Scheme::Plain && usable(c, this.mode());
                     let span = if fixed { canon } else { r.ident };
                     let text = this.str(span);
-                    let renamed = (!fixed && is_reserved(text)).then(|| unreserved(text.to_string()));
+                    let renamed = (!fixed && is_reserved(text, this.mode()))
+                        .then(|| unreserved(text.to_string(), this.mode()));
                     (canon, fixed, span, renamed)
                 })
                 .collect()
@@ -798,7 +807,7 @@ impl NameTable {
                 let mut name = self.str(chosen[m]).to_string();
                 name.push('_');
                 disambiguator(params.get(m), self.str(canon[m]), &mut name);
-                renamed.push((m, unreserved(name)));
+                renamed.push((m, unreserved(name, self.mode())));
             }
         }
         for (m, name) in renamed {
@@ -826,7 +835,7 @@ impl NameTable {
                     if c != previous {
                         previous = c;
                         let fresh = loop {
-                            let candidate = unreserved(format!("{name}_{suffix}"));
+                            let candidate = unreserved(format!("{name}_{suffix}"), self.mode());
                             suffix += 1;
                             if taken.insert(hash_str(&candidate)) {
                                 break candidate;
@@ -918,7 +927,7 @@ impl NameTable {
             while j < items.len() && items[j].0 == record {
                 let ident = self.forms(record).map_or("", |f| f.ident);
                 let fresh = loop {
-                    let candidate = unreserved(format!("{ident}_{suffix}"));
+                    let candidate = unreserved(format!("{ident}_{suffix}"), self.mode());
                     suffix += 1;
                     if taken.insert(hash_str(&candidate)) {
                         break candidate;
@@ -1142,6 +1151,22 @@ impl<'s> Names<'s> {
         let len = window.iter().position(|&b| b == 0)?;
         let text = &window[..len];
         (len >= MIN_STRING_LEN && is_printable(text)).then_some(text)
+    }
+
+    /// The fixed format operand proves why these bytes are being read as text; unlike a name
+    /// candidate it can be as short as `%d`, but its terminator must also be file-backed.
+    pub(crate) fn printf_format_at(&self, va: u64) -> Option<&'s [u8]> {
+        let section = self.image.section_at(va)?;
+        let mapping = self.image.mapping_at(va)?;
+        if section.kind != SectionKind::ReadOnlyData || !mapping.perm.readable() || mapping.perm.writable() {
+            return None;
+        }
+        let bytes = self.image.bytes_from(va)?;
+        let remaining = section.size.min(section.file_size).checked_sub(va - section.va)?;
+        let cap = remaining.min((MAX_STRING_LEN + 1) as u64) as usize;
+        let window = &bytes[..bytes.len().min(cap)];
+        let text = &window[..window.iter().position(|&b| b == 0)?];
+        is_printable(text).then_some(text)
     }
 }
 

@@ -14,7 +14,7 @@ use fd_discover::{FuncId, Program};
 use fd_emit::ParamLoc;
 use fd_image::Image;
 use fd_ir::{AbiDesc, RegId};
-use fd_project::ctype::{EnumId, RecordId, Scalar, Signature, Type, TypeId, TypeStore};
+use fd_project::ctype::{CallingConvention, EnumId, RecordId, Scalar, Signature, Type, TypeId, TypeStore};
 use fd_project::{Level, Problem, Project, Prop, Subject, Typed};
 
 /// One argument location a signature's parameter takes (a structure passed by value in two
@@ -40,6 +40,8 @@ pub struct PlacedSig {
     pub result: Option<(RegId, TypeId)>,
     /// The result is a structure returned through a hidden pointer (passed first).
     pub hidden_result: bool,
+    /// The result cannot be asserted with the available machine locations.
+    pub result_unplaced: bool,
     /// Parameters the ABI placement could not express (a structure passed in memory larger
     /// than the stack slots described, `long double`): named here, not printed.
     pub unplaced: Vec<String>,
@@ -124,6 +126,8 @@ pub(crate) fn open(
 pub fn abi_of(image: &Image) -> fd_project::ctype::Abi {
     match image.abi() {
         fd_image::Abi::Win64 => fd_project::ctype::Abi::Win64,
+        fd_image::Abi::Win32 => fd_project::ctype::Abi::Win32,
+        fd_image::Abi::SysV32 => fd_project::ctype::Abi::SysV32,
         _ => fd_project::ctype::Abi::SysV,
     }
 }
@@ -196,8 +200,19 @@ impl Bound {
                         Prop::Sig => {
                             if let Some(Typed::Sig(sig)) = project.typed.get(&(subject.clone(), Prop::Sig)) {
                                 let placed = place(store, abi, sig);
+                                if let Some(note) = convention_note(sig) {
+                                    problems.push(problem(
+                                        line,
+                                        Level::Warning,
+                                        "sig-convention",
+                                        note.into(),
+                                    ));
+                                }
+                                if placed.result_unplaced {
+                                    problems.push(problem(line, Level::Warning, "sig-unplaced", "the signature's result has no location the text can print: using the analyzed result".into()));
+                                }
                                 for p in &placed.unplaced {
-                                    problems.push(problem(line, Level::Warning, "sig-unplaced", format!("parameter `{p}` of the signature has no argument location the text can print (a structure passed in memory, a long double): left out")));
+                                    problems.push(problem(line, Level::Warning, "sig-unplaced", format!("parameter `{p}` of the signature has no argument location the text can print: left out")));
                                 }
                                 f.sig = Some(placed);
                             }
@@ -409,11 +424,12 @@ impl Bound {
 /// start).
 fn instruction_start(image: &Image, program: &Program, id: FuncId, va: u64) -> bool {
     use iced_x86::{Decoder, DecoderOptions};
+    let Some(bitness) = image.arch().x86_bitness() else { return false };
     let f = program.function(id);
     let Some((start, end)) = f.block_ranges().find(|(s, e)| s.0 <= va && va < e.0) else { return false };
     let Some(bytes) = image.bytes_from(start.0) else { return false };
     let len = ((end.0 - start.0) as usize).min(bytes.len());
-    let mut decoder = Decoder::with_ip(64, &bytes[..len], start.0, DecoderOptions::NONE);
+    let mut decoder = Decoder::with_ip(bitness, &bytes[..len], start.0, DecoderOptions::NONE);
     while decoder.can_decode() {
         let ip = decoder.ip();
         if ip == va {
@@ -439,6 +455,7 @@ fn instruction_start(image: &Image, program: &Program, id: FuncId, va: u64) -> b
 /// binary needs to find a function again.
 pub fn fingerprint(image: &Image, program: &Program, id: FuncId) -> (String, u64) {
     use iced_x86::{Decoder, DecoderOptions, OpKind, Register};
+    let Some(bitness) = image.arch().x86_bitness() else { return (String::new(), 0) };
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     let mut mix = |v: u64| {
         for b in v.to_le_bytes() {
@@ -451,7 +468,7 @@ pub fn fingerprint(image: &Image, program: &Program, id: FuncId) -> (String, u64
     for (start, end) in f.block_ranges() {
         let Some(bytes) = image.bytes_from(start.0) else { continue };
         let len = ((end.0 - start.0) as usize).min(bytes.len());
-        let mut decoder = Decoder::with_ip(64, &bytes[..len], start.0, DecoderOptions::NONE);
+        let mut decoder = Decoder::with_ip(bitness, &bytes[..len], start.0, DecoderOptions::NONE);
         while decoder.can_decode() {
             let i = decoder.decode();
             mix(i.code() as u64);
@@ -497,14 +514,20 @@ pub fn fingerprint(image: &Image, program: &Program, id: FuncId) -> (String, u64
 /// value: System V in one or two registers by the class of its eightbytes when it is at most 16
 /// bytes (else in memory), Windows x64 in a register when it is 1, 2, 4 or 8 bytes (else by
 /// pointer to a copy). A structure result larger than registers hold comes back through a
-/// hidden pointer passed first.
+/// hidden pointer passed first. IA-32 places stack arguments in four-byte slots from entry
+/// ESP+4. An explicit Win32 `__thiscall` uses ECX for the receiver pointer; `__fastcall`
+/// uses ECX and EDX for the first two eligible scalars.
 pub fn place(store: &TypeStore, abi: &AbiDesc, sig: &Signature) -> PlacedSig {
+    if abi.stack_slot_bytes == 4 {
+        return place_ia32(store, abi, sig);
+    }
     let win = abi.args_share_positions;
     let mut placed = PlacedSig {
         sig: sig.clone(),
         params: Vec::new(),
         result: None,
         hidden_result: false,
+        result_unplaced: false,
         unplaced: Vec::new(),
     };
     let mut int = 0usize;
@@ -635,6 +658,70 @@ pub fn place(store: &TypeStore, abi: &AbiDesc, sig: &Signature) -> PlacedSig {
     placed
 }
 
+fn place_ia32(store: &TypeStore, abi: &AbiDesc, sig: &Signature) -> PlacedSig {
+    let word = u64::from(abi.stack_slot_bytes);
+    let is_word_scalar = |ty| {
+        matches!(
+            store.scalar(ty),
+            Some(Scalar::Int { .. } | Scalar::Bool | Scalar::Enum(_) | Scalar::Pointer)
+        ) && store.size_align(ty).is_some_and(|(size, _)| size > 0 && size <= word)
+    };
+    let result =
+        abi.int_results.first().copied().filter(|_| is_word_scalar(sig.ret)).map(|reg| (reg, sig.ret));
+    let ret = store.get(store.strip(sig.ret));
+    let result_unplaced = result.is_none() && !matches!(ret, Type::Void);
+    let mut placed = PlacedSig {
+        sig: sig.clone(),
+        params: Vec::new(),
+        result,
+        hidden_result: false,
+        result_unplaced,
+        unplaced: Vec::new(),
+    };
+    // An aggregate result may add a hidden pointer before the first explicit argument.
+    // Do not assert argument locations when that convention has not been established.
+    let mut offset = (!matches!(ret, Type::Record(_))).then_some(i64::from(abi.return_address_bytes));
+    // The IA-32 ISA uses the same register roots as x64, but with 32-bit values.
+    use fd_x86::regs::{RCX, RDX};
+    let mut fastcall_regs = [RCX, RDX].into_iter();
+    let register_convention =
+        matches!(sig.convention, Some(CallingConvention::Thiscall | CallingConvention::Fastcall));
+    for (index, (name, ty)) in sig.params.iter().enumerate() {
+        let scalar = store.scalar(*ty);
+        let word_scalar = is_word_scalar(*ty);
+        let reg = offset.and_then(|_| match sig.convention {
+            Some(CallingConvention::Thiscall) if index == 0 => Some(RCX),
+            Some(CallingConvention::Fastcall) if word_scalar => fastcall_regs.next(),
+            _ => None,
+        });
+        let loc = reg.map(ParamLoc::Reg).or_else(|| {
+            offset
+                .filter(|_| word_scalar || matches!(scalar, Some(Scalar::Float { bits: 32 })))
+                .map(ParamLoc::Stack)
+        });
+        if let Some(loc) = loc {
+            placed.params.push(PlacedParam { loc, name: name.clone(), ty: *ty, index, part: None });
+        } else {
+            placed.unplaced.push(name.clone().unwrap_or_else(|| format!("#{}", index + 1)));
+        }
+        if reg.is_some() {
+            continue;
+        }
+        // A wide scalar can occupy known stack space without having a printable location.
+        // For the register conventions, stop at unproven layouts: C layout alone cannot
+        // establish how a C++ aggregate is passed or where following arguments go.
+        let size = store
+            .size_align(*ty)
+            .map(|(size, _)| size)
+            .filter(|&size| !register_convention || (scalar.is_some() && matches!(size, 1 | 2 | 4 | 8)));
+        offset = offset.zip(size).and_then(|(offset, size)| {
+            let stack_bytes = size.div_ceil(word).checked_mul(word)?;
+            offset.checked_add_unsigned(stack_bytes)
+        });
+    }
+    placed
+}
+
 enum Class {
     Void,
     Int,
@@ -692,7 +779,7 @@ pub(crate) struct AnchorRecord {
     pub params: Box<[(fd_analysis::interface::Loc, u32)]>,
     /// The view the result points to, or `NO_VIEW`.
     pub result: u32,
-    /// 64-bit loads of a constant address that point to a view: (address, view), in value order.
+    /// Pointer-width loads of a constant address that point to a view: (address, view), in value order.
     pub loads: Box<[(u64, u32)]>,
     pub merges: Box<[(fd_analysis::types::Tag, fd_analysis::types::Tag)]>,
 }
@@ -729,7 +816,7 @@ impl AnchorRecord {
             .iter()
             .filter_map(|&(value, vt)| {
                 let view = vt.pointee?;
-                if func.op(value) != fd_ir::Op::Load || func.ty(value).bits() != 64 {
+                if func.op(value) != fd_ir::Op::Load || func.ty(value) != func.isa().ptr_ty() {
                     return None;
                 }
                 let &addr = func.args(value).first()?;
@@ -777,7 +864,7 @@ pub(crate) struct AnchorInput<'a> {
 /// Which of a function's structure views (`Types::views`) are a project's structures: the
 /// anchors (`docs/reference/PROJECT.md`, "Anchors"). A view is structure `R` when
 /// - the project types the value it belongs to `R *`: a parameter or the result of the
-///   function's `sig`, a parameter record, a 64-bit load of a global whose type is `R *`;
+///   function's `sig`, a parameter record, a pointer-width load of a global whose type is `R *`;
 /// - its tag is anchored by a callee (the callee's parameter or result, adopted), by a `sig`
 ///   (`Tag::new(entry, slot)` of any function), by the whole-program merge (`extra`), or is a
 ///   class of the class model whose name `R` has;
@@ -983,6 +1070,9 @@ pub(crate) fn title_lines(out: &mut String, session: &crate::Session, user: &Use
             out.push_str(" * signature (project): ");
             crate::text::comment(out, spell_sig(store, &sig.sig));
             out.push('\n');
+            if let Some(note) = convention_note(&sig.sig) {
+                let _ = writeln!(out, " * project: {note}");
+            }
         }
     }
     if let Some(c) = &user.comment {
@@ -1005,7 +1095,18 @@ pub fn spell_sig(store: &TypeStore, sig: &Signature) -> String {
     if params.is_empty() {
         params.push("void".to_string());
     }
-    store.declare(sig.ret, &format!("{}({})", sig.name, params.join(", ")))
+    let declarator = match sig.convention {
+        Some(convention) => format!("{} {}({})", convention.keyword(), sig.name, params.join(", ")),
+        None => format!("{}({})", sig.name, params.join(", ")),
+    };
+    store.declare(sig.ret, &declarator)
+}
+
+fn convention_note(sig: &Signature) -> Option<&'static str> {
+    // MSVC uses the C convention for variadic stdcall declarations. Keep the existing
+    // stack layout and the keyword as written, without claiming callee stack cleanup.
+    (sig.variadic && sig.convention == Some(CallingConvention::Stdcall))
+        .then_some("variadic `__stdcall` uses `__cdecl` argument placement")
 }
 
 /// The project's lines a function's header gets once its text is printed: what was asserted
@@ -1198,8 +1299,11 @@ pub(crate) fn user_declarations(session: &crate::Session, outs: &[std::sync::Mut
         bound.project.dir.join(fd_project::TYPES_FILE).display()
     );
     // The names a project may use that C and the prelude do not declare.
-    text.push_str(
-        "#ifndef FD_PROJECT_NAMES\n#define FD_PROJECT_NAMES\ntypedef uint8_t BYTE;\ntypedef uint16_t WORD;\ntypedef uint32_t DWORD;\ntypedef uint64_t QWORD;\ntypedef uint64_t DWORD64;\ntypedef int32_t INT;\ntypedef uint32_t UINT;\ntypedef int32_t LONG;\ntypedef uint32_t ULONG;\ntypedef int64_t LONGLONG;\ntypedef uint64_t ULONGLONG;\ntypedef int32_t BOOL;\ntypedef uint8_t BOOLEAN;\ntypedef uint64_t SIZE_T;\ntypedef uint16_t WCHAR;\ntypedef int64_t ssize_t;\ntypedef uint16_t char16_t;\ntypedef uint32_t char32_t;\n#endif\n\n",
+    let (size_t, ssize_t) =
+        if store.abi.pointer_size() == 4 { ("uint32_t", "int32_t") } else { ("uint64_t", "int64_t") };
+    let _ = write!(
+        text,
+        "#ifndef FD_PROJECT_NAMES\n#define FD_PROJECT_NAMES\ntypedef uint8_t BYTE;\ntypedef uint16_t WORD;\ntypedef uint32_t DWORD;\ntypedef uint64_t QWORD;\ntypedef uint64_t DWORD64;\ntypedef int32_t INT;\ntypedef uint32_t UINT;\ntypedef int32_t LONG;\ntypedef uint32_t ULONG;\ntypedef int64_t LONGLONG;\ntypedef uint64_t ULONGLONG;\ntypedef int32_t BOOL;\ntypedef uint8_t BOOLEAN;\ntypedef {size_t} SIZE_T;\ntypedef uint16_t WCHAR;\ntypedef {ssize_t} ssize_t;\ntypedef uint16_t char16_t;\ntypedef uint32_t char32_t;\n#endif\n\n"
     );
     for (e, en) in store.enums.iter().enumerate() {
         if !en.name.is_empty() && !en.values.is_empty() {
@@ -1231,4 +1335,109 @@ pub(crate) fn user_declarations(session: &crate::Session, outs: &[std::sync::Mut
         fd_project::ctype::render::render(store, id, &g, &mut text, &mut done);
     }
     text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fd_project::ctype::{Abi, parse::parse_signature};
+
+    #[test]
+    fn ia32_project_signatures_place_scalars_in_four_byte_stack_slots() {
+        for (c, machine) in [(Abi::SysV32, &fd_x86::SYSV32), (Abi::Win32, &fd_x86::WIN32)] {
+            let mut store = TypeStore::new(c);
+            let sig = parse_signature("int *fold(const int *p, long x, size_t y)", &mut store).unwrap();
+            let placed = place(&store, machine, &sig);
+            let offsets: Vec<_> = placed.params.iter().map(|p| p.loc).collect();
+            assert_eq!(offsets, [ParamLoc::Stack(4), ParamLoc::Stack(8), ParamLoc::Stack(12)]);
+            assert_eq!(placed.result, Some((fd_x86::regs::RAX, sig.ret)));
+            assert!(placed.unplaced.is_empty());
+        }
+    }
+
+    #[test]
+    fn win32_project_conventions_roundtrip_and_place_arguments() {
+        use fd_x86::regs::{RCX, RDX};
+        let mut store = TypeStore::new(Abi::Win32);
+        let stack_only = [ParamLoc::Stack(4), ParamLoc::Stack(8), ParamLoc::Stack(12)];
+        for (text, expected) in [
+            ("int __cdecl f(int *p, short n, int x)", stack_only),
+            ("int __stdcall f(int *p, short n, int x)", stack_only),
+            (
+                "int *__thiscall f(int *p, short n, int x)",
+                [ParamLoc::Reg(RCX), ParamLoc::Stack(4), ParamLoc::Stack(8)],
+            ),
+            (
+                "int (*__fastcall f(int *p, short n, int x))(int)",
+                [ParamLoc::Reg(RCX), ParamLoc::Reg(RDX), ParamLoc::Stack(4)],
+            ),
+            (
+                "int __fastcall f(float s, int *p, short n)",
+                [ParamLoc::Stack(4), ParamLoc::Reg(RCX), ParamLoc::Reg(RDX)],
+            ),
+        ] {
+            let sig = parse_signature(text, &mut store).unwrap();
+            let printed = spell_sig(&store, &sig);
+            let roundtrip = parse_signature(&printed, &mut store).unwrap();
+            assert_eq!(printed, text);
+            assert_eq!(roundtrip.convention, sig.convention);
+            assert_eq!(roundtrip.params, sig.params);
+            assert_eq!(roundtrip.ret, sig.ret);
+            let placed = place(&store, &fd_x86::WIN32, &roundtrip);
+            assert_eq!(placed.params.iter().map(|p| p.loc).collect::<Vec<_>>(), expected, "{text}");
+            assert!(placed.unplaced.is_empty(), "{text}");
+            assert_eq!(placed.result, Some((fd_x86::regs::RAX, sig.ret)));
+        }
+        let variadic = parse_signature("int __stdcall f(int n, ...)", &mut store).unwrap();
+        assert_eq!(place(&store, &fd_x86::WIN32, &variadic).params[0].loc, ParamLoc::Stack(4));
+        assert!(convention_note(&variadic).is_some());
+    }
+
+    #[test]
+    fn win32_fastcall_does_not_use_registers_for_wide_scalars_or_guess_aggregate_layouts() {
+        use fd_project::ctype::{layout::finish, parse::parse_header};
+        use fd_x86::regs::{RCX, RDX};
+        let mut store = TypeStore::new(Abi::Win32);
+        assert!(parse_header("struct S { int member; };", &mut store).is_empty());
+        assert!(finish(&mut store).is_empty());
+        for ty in ["double", "long long"] {
+            let text = format!("long long __fastcall f({ty} wide, int *p, bool n, float s, int x)");
+            let sig = parse_signature(&text, &mut store).unwrap();
+            let placed = place(&store, &fd_x86::WIN32, &sig);
+            assert_eq!(placed.unplaced, ["wide"], "{text}");
+            assert!(placed.result_unplaced, "{text}");
+            assert_eq!(
+                placed.params.iter().map(|p| (p.index, p.loc)).collect::<Vec<_>>(),
+                [
+                    (1, ParamLoc::Reg(RCX)),
+                    (2, ParamLoc::Reg(RDX)),
+                    (3, ParamLoc::Stack(12)),
+                    (4, ParamLoc::Stack(16))
+                ],
+                "{text}"
+            );
+        }
+        for text in [
+            "struct S __fastcall f(int x)",
+            "int __fastcall f(struct S by_value, int x)",
+            "int __fastcall f(__int128 unsupported, int x)",
+        ] {
+            let sig = parse_signature(text, &mut store).unwrap();
+            let placed = place(&store, &fd_x86::WIN32, &sig);
+            assert!(placed.params.is_empty(), "{text}");
+            assert_eq!(placed.unplaced.len(), sig.params.len(), "{text}");
+        }
+    }
+
+    #[test]
+    fn ia32_unplaced_wide_arguments_still_occupy_all_their_stack_slots() {
+        let mut store = TypeStore::new(Abi::SysV32);
+        let sig = parse_signature("long long f(int *p, long long wide, int x)", &mut store).unwrap();
+        let placed = place(&store, &fd_x86::SYSV32, &sig);
+        let locations: Vec<_> = placed.params.iter().map(|p| (p.index, p.loc)).collect();
+        assert_eq!(locations, [(0, ParamLoc::Stack(4)), (2, ParamLoc::Stack(16))]);
+        assert_eq!(placed.unplaced, ["wide"]);
+        assert!(placed.result_unplaced);
+        assert_eq!(placed.result, None);
+    }
 }

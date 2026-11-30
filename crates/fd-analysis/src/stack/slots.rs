@@ -5,7 +5,7 @@ use fd_ir::{AbiDesc, Block, Cfg, Function, Inst, Op};
 use super::classify::Val;
 use super::frame::AlignedBase;
 
-/// A `Load` or `Store` at `base + off`.
+/// A load or (possibly conditional) store at `base + off`.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Access {
     pub(crate) inst: Inst,
@@ -14,7 +14,9 @@ pub(crate) struct Access {
     pub(crate) off: i64,
     pub(crate) size: u32,
     pub(crate) store: bool,
-    /// Entry-offset range the access may cover: `[lo, hi)`; exact on the entry base.
+    pub(crate) checked_write: bool,
+    /// Entry-offset range the access may cover: `[lo, hi)`; exact on the entry base. In a
+    /// refined private aligned group, the offsets instead use the group's lowest possible base.
     pub(crate) lo: i64,
     pub(crate) hi: i64,
     pub(crate) slot: u32,
@@ -27,6 +29,8 @@ pub(crate) struct Escape {
     /// Entry-offset range `[lo, hi]` of the escaping address (`lo == hi` on the entry base); `None`
     /// for an escape of the stack as a whole (an unknown effect, a stack pointer written by a call).
     pub(crate) at: Option<(i64, i64)>,
+    /// An exact entry address stored as a value or passed to a call as an argument.
+    pub(crate) passes_address: bool,
     /// Lowest entry offset the escaping value can take; `None`: unbounded.
     pub(crate) floor: Option<i64>,
     /// The escaping value may be used to access the escape's offset. Not when it is only compared,
@@ -98,10 +102,10 @@ pub(crate) enum Decision {
 /// A maximal group of accesses with overlapping ranges.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct SlotData {
-    /// Hull of the accesses' entry-offset ranges.
+    /// Hull of the accesses' ranges (same coordinate as `Access::lo`).
     pub(crate) lo: i64,
     pub(crate) hi: i64,
-    /// The highest possible start (equal to `lo` on the entry base).
+    /// The highest possible start in that coordinate (equal to `lo` on the entry base).
     pub(crate) start_hi: i64,
     /// The common base, `None` when the accesses use several.
     pub(crate) base: Option<u8>,
@@ -110,6 +114,7 @@ pub(crate) struct SlotData {
     pub(crate) len: u32,
     pub(crate) loads: u32,
     pub(crate) stores: u32,
+    pub(crate) checked_write: bool,
     pub(crate) decision: Decision,
 }
 
@@ -127,8 +132,11 @@ pub(crate) struct Scan {
     pub(crate) escapes: Vec<Escape>,
     pub(crate) sites: Vec<SiteRec>,
     pub(crate) unclassified: u32,
+    /// A checked write whose range was not classified; it may alias any slot.
+    pub(crate) unclassified_checked_write: bool,
     pub(crate) order: Vec<u32>,
     pub(crate) slots: Vec<SlotData>,
+    refined_aligned: bool,
 }
 
 pub(crate) const NO_ACCESS: u32 = u32::MAX;
@@ -141,8 +149,10 @@ impl Scan {
         self.escapes.clear();
         self.sites.clear();
         self.unclassified = 0;
+        self.unclassified_checked_write = false;
         self.order.clear();
         self.slots.clear();
+        self.refined_aligned = false;
     }
 
     pub(crate) fn access(&self, inst: Inst) -> Option<&Access> {
@@ -184,13 +194,29 @@ impl Scan {
                     // be the address of the slot above it); a stack pointer moved down by a
                     // run-time amount points below the fixed frame (P8(d)).
                     let designates = !matches!(val(inst), Val::Below { .. }) && data.op != Op::ICmp;
-                    me.escapes.push(Escape { inst, at: Some((lo, hi)), floor, designates, handed_on });
+                    let passes_address = base == 0
+                        && matches!(val(at), Val::Frame { .. })
+                        && floor == Some(off)
+                        && !handed_on
+                        && matches!(data.op, Op::Store | Op::StoreCheckedIf | Op::Call | Op::TailCall);
+                    me.escapes.push(Escape {
+                        inst,
+                        at: Some((lo, hi)),
+                        passes_address,
+                        floor,
+                        designates,
+                        handed_on,
+                    });
                 };
                 let escape =
                     |at: Inst, floor: Option<Option<i64>>, me: &mut Self| escape_as(at, floor, false, me);
                 match data.op {
-                    Op::Load | Op::Store => {
-                        let store = data.op == Op::Store;
+                    Op::Load | Op::Store | Op::StoreCheckedIf => {
+                        let store = data.op != Op::Load;
+                        let checked_write = data.op == Op::StoreCheckedIf;
+                        if checked_write && !matches!(val(args[0]), Val::Frame { .. }) {
+                            self.unclassified_checked_write = true;
+                        }
                         match val(args[0]) {
                             Val::Frame { base, off } => {
                                 let ty = if store { func.ty(args[1]) } else { data.ty };
@@ -204,6 +230,7 @@ impl Scan {
                                     off,
                                     size,
                                     store,
+                                    checked_write,
                                     lo,
                                     hi: hi + i64::from(size),
                                     slot: 0,
@@ -257,6 +284,7 @@ impl Scan {
                             self.escapes.push(Escape {
                                 inst,
                                 at: None,
+                                passes_address: false,
                                 floor: None,
                                 designates: true,
                                 handed_on: false,
@@ -270,6 +298,7 @@ impl Scan {
                             self.escapes.push(Escape {
                                 inst,
                                 at: None,
+                                passes_address: false,
                                 floor: None,
                                 designates: true,
                                 handed_on: false,
@@ -326,6 +355,7 @@ impl Scan {
                 len: 0,
                 loads: 0,
                 stores: 0,
+                checked_write: false,
                 decision: Decision::Promote,
             };
             let index = self.slots.len() as u32;
@@ -336,6 +366,7 @@ impl Scan {
                 }
                 access.slot = index;
                 slot.hi = slot.hi.max(access.hi);
+                slot.checked_write |= access.checked_write;
                 slot.start_hi = slot.start_hi.max(access.hi - i64::from(access.size));
                 if slot.base != Some(access.base) {
                     slot.base = None;
@@ -350,6 +381,34 @@ impl Scan {
             }
             self.slots.push(slot);
         }
+    }
+
+    /// The caller has proven there is one aligned base and no use of these ranges at calls or
+    /// escapes. Keep the widened ranges for aliasing with entry SP: only refine whole groups
+    /// that lie below entry SP and already contain no entry-base access. Within such a group,
+    /// the alignment uncertainty is a common displacement, not a source of overlap.
+    pub(crate) fn refine_private_aligned_slots(&mut self) {
+        let mut refined = false;
+        for slot in &self.slots {
+            if slot.base != Some(1) || slot.hi > 0 {
+                continue;
+            }
+            for &index in &self.order[slot.first as usize..][..slot.len as usize] {
+                let a = &mut self.accesses[index as usize];
+                a.hi = a.lo + i64::from(a.size);
+            }
+            refined = true;
+        }
+        if refined {
+            self.order.clear();
+            self.slots.clear();
+            self.build_slots();
+            self.refined_aligned = true;
+        }
+    }
+
+    pub(crate) fn is_refined_aligned(&self, slot: SlotData) -> bool {
+        self.refined_aligned && slot.base == Some(1) && slot.hi <= 0
     }
 
     /// The accesses of slot `slot`, sorted by position.

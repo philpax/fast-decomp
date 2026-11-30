@@ -16,6 +16,7 @@ fn load(path: &Path) -> Image {
     let image = Image::open(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
     assert_eq!(image.warnings(), [], "{}", path.display());
     assert_eq!((image.format(), image.arch(), image.abi()), (Format::Elf, Arch::X86_64, Abi::SysV));
+    assert_eq!(image.elf32_textrel(), None);
     image
 }
 
@@ -304,4 +305,257 @@ fn stripped_and_sectionless_files_keep_what_the_loader_needs() {
 fn an_image_can_be_shared_between_threads() {
     fn assert_send_sync<T: Send + Sync>() {}
     assert_send_sync::<Image>();
+}
+
+fn elf32_va(off: u32) -> u64 {
+    u64::from(support::synth::ELF32_BASE + off)
+}
+
+#[test]
+fn elf32_dynamic_rel_symbols_imports_and_eh_frame() {
+    let image = Image::parse(support::synth::elf32_dynamic().0).unwrap();
+    assert_eq!(image.warnings(), []);
+    assert_eq!((image.format(), image.arch(), image.abi()), (Format::Elf, Arch::X86, Abi::SysV32));
+    assert_eq!((image.arch().x86_bitness(), image.pointer_size()), (Some(32), 4));
+    assert_eq!(image.image_base(), elf32_va(0));
+    assert_eq!(image.entry(), Some(elf32_va(0x340)));
+    assert_eq!(
+        image.section_by_name(".text").map(|s| (s.va, s.kind)),
+        Some((elf32_va(0x330), SectionKind::Code))
+    );
+    assert_eq!(
+        image.symbol_at(elf32_va(0x33c)).map(|s| (s.name, s.size, s.source)),
+        Some(("local", 4, fd_image::SymbolSource::ElfSymtab))
+    );
+    assert_eq!(
+        image.symbol_at(elf32_va(0x340)).map(|s| (s.name, s.size, s.source)),
+        Some(("defined", 8, fd_image::SymbolSource::ElfDynsym))
+    );
+    assert_eq!(image.exports().map(|e| e.name).collect::<Vec<_>>(), ["defined", "resolver"]);
+    assert_eq!(image.libraries().collect::<Vec<_>>(), ["libtest.so"]);
+    let at = |off| image.import_by_slot(elf32_va(off)).unwrap();
+    assert_eq!((at(0x4cc).name, at(0x4cc).library, at(0x4cc).version), ("callee", "libtest.so", "TEST_1.0"));
+    assert_eq!((at(0x488).name, at(0x488).weak, at(0x488).addend), ("weak_fn", true, -4));
+    assert_eq!((at(0x4bc).name, at(0x4bc).weak, at(0x4bc).addend), ("weak_fn", true, 0));
+    assert_eq!((at(0x494).name, at(0x494).defined_at), ("resolver", None));
+    assert_eq!(
+        image.import_stubs().map(|(stub, imp)| (stub, imp.slot)).collect::<Vec<_>>(),
+        [
+            (elf32_va(0x410), elf32_va(0x4cc)), // absolute, not RIP-relative
+            (elf32_va(0x420), elf32_va(0x4d0)), // EBX + 16
+            (elf32_va(0x440), elf32_va(0x4bc)), // endbr32; EBX - 4
+        ]
+    );
+    for off in [0x488, 0x490, 0x494, 0x4bc, 0x4cc, 0x4d0] {
+        assert_eq!(image.read_pointer(elf32_va(off)), None, "runtime slot {off:#x}");
+    }
+    assert_eq!(image.ifunc_slots()[0].target, elf32_va(0x350));
+    assert_eq!(
+        image.read_pointer(elf32_va(0x480)),
+        Some(elf32_va(0x340)),
+        "RELATIVE has zero bias at linked addresses"
+    );
+    assert_eq!(image.read_pointer(elf32_va(0x484)), Some(elf32_va(0x33c)), "R_386_32 includes its addend");
+    assert_eq!(image.read_pointer(elf32_va(0x498)), Some(8), "S + A wraps to 32 bits");
+    assert_eq!(image.read_pointer(elf32_va(0x48c)), Some(0x1122_3344));
+    assert_eq!(image.read_u64(elf32_va(0x48c)), Some(elf32_va(0x350) << 32 | 0x1122_3344));
+    assert_eq!(
+        image
+            .entry_points()
+            .iter()
+            .filter(|e| e.kind == EntryKind::InitArray)
+            .map(|e| e.va)
+            .collect::<Vec<_>>(),
+        [elf32_va(0x340), elf32_va(0x33c)]
+    );
+    let fde = image.function_hints().iter().find(|h| h.source == HintSource::EhFrame).unwrap();
+    assert_eq!((fde.start, fde.end()), (elf32_va(0x340), Some(elf32_va(0x348))));
+}
+
+#[test]
+fn elf32_textrel_reads_flags_through_the_first_null() {
+    use support::synth::{ELF32_DYNAMIC, elf32_dynamic};
+
+    const DYNAMIC_PH: usize = 52 + 32;
+    for (tags, expected) in [
+        (&[(30, 8), (0, 0)][..], Some(false)),     // DT_FLAGS without DF_TEXTREL
+        (&[(22, 0), (0, 0)], Some(true)),          // DT_TEXTREL
+        (&[(30, 4), (30, 8), (0, 0)], Some(true)), // a later DT_FLAGS doesn't erase evidence
+        (&[(0x6fff_ffef, 0), (0, 0), (22, 0)], Some(false)), // unrelated tag; ignore records after DT_NULL
+        (&[(30, 8)], None),                        // no DT_NULL
+        (&[(22, 0)], None),                        // even with a marker, the evidence is incomplete
+    ] {
+        let mut bytes = elf32_dynamic();
+        let size = (tags.len() * 8) as u32;
+        bytes.put_u32(DYNAMIC_PH + 16, size).put_u32(DYNAMIC_PH + 20, size);
+        for (i, &(tag, val)) in tags.iter().enumerate() {
+            let at = ELF32_DYNAMIC + i * 8;
+            bytes.put_u32(at, tag).put_u32(at + 4, val);
+        }
+        let image = Image::parse(bytes.0).unwrap();
+        assert_eq!(image.warnings(), []);
+        assert_eq!(image.elf32_textrel(), expected, "{tags:x?}");
+    }
+}
+
+#[test]
+fn elf32_textrel_requires_unambiguous_mapped_dynamic_records() {
+    use support::synth::{ELF32_DYNAMIC, ELF32_SECTION_TABLE, elf32_dynamic};
+
+    const LOAD_PH: usize = 52;
+    const DYNAMIC_PH: usize = LOAD_PH + 32;
+    let check = |bytes| assert_eq!(Image::parse(bytes).unwrap().elf32_textrel(), None);
+    for (at, val) in [
+        (DYNAMIC_PH + 4, ELF32_DYNAMIC as u32 + 8), // offset and VA disagree
+        (LOAD_PH + 16, ELF32_DYNAMIC as u32 + 8),   // the complete file span isn't mapped
+        (DYNAMIC_PH + 16, 9),                       // partial dynamic record
+        (DYNAMIC_PH + 20, 8),                       // file size exceeds memory size
+    ] {
+        let mut bytes = elf32_dynamic();
+        bytes.put_u32(ELF32_DYNAMIC, 0); // an early DT_NULL cannot make the span valid
+        bytes.put_u32(at, val);
+        check(bytes.0);
+    }
+
+    let mut duplicate = elf32_dynamic();
+    duplicate.0.copy_within(DYNAMIC_PH..DYNAMIC_PH + 32, DYNAMIC_PH + 32);
+    check(duplicate.0);
+
+    let mut extended = elf32_dynamic();
+    extended.put(44, &0xffffu16.to_le_bytes()).put_u32(ELF32_SECTION_TABLE + 28, 3);
+    check(extended.0);
+
+    let mut truncated = elf32_dynamic();
+    let moved = truncated.len();
+    truncated.0.extend_from_within(LOAD_PH..LOAD_PH + 3 * 32);
+    truncated.put_u32(28, moved as u32).put(44, &4u16.to_le_bytes());
+    check(truncated.0);
+}
+
+#[test]
+fn elf32_sectionless_and_got_evidence() {
+    use support::synth::{ELF32_DYNAMIC, elf32_dynamic};
+    let mut bare = elf32_dynamic();
+    bare.put_u32(32, 0).put_u32(48, 0);
+    // String table preceding the symbol table makes a hash necessary without section headers.
+    let image = Image::parse(bare.0).unwrap();
+    assert_eq!(image.warnings(), []);
+    assert_eq!((image.sections().len(), image.imports().len(), image.symbols().len()), (0, 5, 2));
+    assert_eq!(image.import_stubs().count(), 0);
+    assert!(
+        image.function_hints().iter().any(|h| h.source == HintSource::EhFrame && h.start == elf32_va(0x340))
+    );
+
+    // GNU hash may be replaced by a fixed 32-bit SysV hash in a sectionless image.
+    let mut sysv = elf32_dynamic();
+    sysv.put_u32(32, 0).put_u32(48, 0).put_u32(ELF32_DYNAMIC + 8 * 5, 4);
+    sysv.put_u32(0x2a4, 5); // nchain
+    assert_eq!(Image::parse(sysv.0).unwrap().imports().len(), 5);
+
+    for got in [0, 0xdead_beef] {
+        let mut no_got = elf32_dynamic();
+        no_got.put_u32(ELF32_DYNAMIC + 8 * 12 + 4, got);
+        let image = Image::parse(no_got.0).unwrap();
+        assert_eq!(image.warnings(), []);
+        assert_eq!(image.import_stubs().map(|(stub, _)| stub).collect::<Vec<_>>(), [elf32_va(0x410)]);
+    }
+}
+
+#[test]
+fn elf32_initializers_do_not_use_runtime_slots_as_constants() {
+    use support::synth::{ELF32_DYNAMIC, elf32_dynamic};
+    let mut bytes = elf32_dynamic();
+    // Two runtime-resolved pointers (IRELATIVE and a symbol-resolving IFUNC relocation),
+    // then one ordinary code pointer. The latter may still be read after the other two.
+    bytes.put_u32(ELF32_DYNAMIC + 8 * 13 + 4, elf32_va(0x490) as u32);
+    bytes.put_u32(ELF32_DYNAMIC + 8 * 14 + 4, 16);
+    bytes.put_u32(0x494, elf32_va(0x350) as u32).put_u32(0x49c, elf32_va(0x340) as u32);
+    let image = Image::parse(bytes.0).unwrap();
+    assert_eq!(image.warnings(), []);
+    assert_eq!(
+        image
+            .entry_points()
+            .iter()
+            .filter(|e| e.kind == EntryKind::InitArray)
+            .map(|e| e.va)
+            .collect::<Vec<_>>(),
+        [elf32_va(0x340)]
+    );
+}
+
+#[test]
+fn elf32_static_irelative_from_allocated_rel_section() {
+    use support::synth::{ELF32_SECTION_TABLE, elf32_dynamic};
+    let mut bytes = elf32_dynamic();
+    bytes.put(16, &2u16.to_le_bytes()).put_u32(52 + 32, 0); // ET_EXEC, no PT_DYNAMIC
+    // Use a section to describe just the IRELATIVE in the fixture's first relocation table.
+    let sh = ELF32_SECTION_TABLE + 40 * 7;
+    bytes.put_u32(sh + 4, 9).put_u32(sh + 8, 2).put_u32(sh + 12, elf32_va(0x2f0) as u32);
+    bytes.put_u32(sh + 16, 0x2f0).put_u32(sh + 20, 8).put_u32(sh + 36, 8);
+    let image = Image::parse(bytes.0).unwrap();
+    assert_eq!(image.warnings(), []);
+    assert_eq!(image.imports().len(), 0);
+    assert_eq!(image.elf32_textrel(), Some(false));
+    assert_eq!(image.ifunc_slots()[0].target, elf32_va(0x350));
+    assert_eq!(image.read_pointer(elf32_va(0x490)), None);
+}
+
+#[test]
+fn elf32_rejects_invalid_modes_and_bounds_optional_tables() {
+    use fd_image::{LoadError, Table};
+    use support::synth::{
+        ELF32_DYNAMIC, ELF32_EH_FRAME, ELF32_LOAD_FILE_SIZE, ELF32_SECTION_TABLE, elf32_dynamic,
+    };
+    let patch = |at, data: &[u8]| Image::parse(elf32_dynamic().put(at, data).0.clone());
+    assert!(
+        matches!(patch(18, &62u16.to_le_bytes()), Err(LoadError::Unsupported { found }) if found.contains("ELF32 for x86-64"))
+    );
+    assert!(
+        matches!(patch(4, &[2]), Err(LoadError::Unsupported { found }) if found.contains("ELF64 for x86"))
+    );
+    for (kind, name) in [(1u16, "ET_REL"), (4, "ET_CORE")] {
+        assert!(
+            matches!(patch(16, &kind.to_le_bytes()), Err(LoadError::Unsupported { found }) if found.contains(name))
+        );
+    }
+    let executable = patch(16, &2u16.to_le_bytes()).unwrap();
+    assert_eq!(executable.entry(), Some(elf32_va(0x340)));
+    let mut truncated = elf32_dynamic().0;
+    truncated.truncate(51);
+    assert!(matches!(
+        Image::parse(truncated),
+        Err(LoadError::Malformed { what: "ELF header truncated", .. })
+    ));
+    assert!(matches!(
+        patch(42, &31u16.to_le_bytes()),
+        Err(LoadError::Malformed { what: "program header entries are too small", .. })
+    ));
+    let image = patch(32, &(ELF32_SECTION_TABLE as u32 + 400).to_le_bytes()).unwrap();
+    let warned = |image: &Image, table| image.warnings().iter().any(|w| w.table == table);
+    assert!(warned(&image, Table::Sections));
+    assert_eq!(image.imports().len(), 5);
+
+    let mut wrong_type = elf32_dynamic();
+    wrong_type.put_u32(ELF32_DYNAMIC + 8 * 11 + 4, 7); // DT_PLTREL=DT_RELA, not the i386 ABI layout
+    let image = Image::parse(wrong_type.0).unwrap();
+    assert!(warned(&image, Table::Relocations));
+    assert!(image.import_by_slot(elf32_va(0x4cc)).is_none());
+    assert!(image.import_by_slot(elf32_va(0x4bc)).is_some());
+
+    let mut past_mapping = elf32_dynamic();
+    past_mapping.put_u32(ELF32_DYNAMIC + 8 * 9 + 4, elf32_va(ELF32_LOAD_FILE_SIZE as u32 - 8) as u32);
+    past_mapping
+        .put_u32(ELF32_LOAD_FILE_SIZE, elf32_va(0x4cc) as u32)
+        .put_u32(ELF32_LOAD_FILE_SIZE + 4, 0x107);
+    let image = Image::parse(past_mapping.0).unwrap();
+    assert!(warned(&image, Table::Relocations));
+    assert!(image.import_by_slot(elf32_va(0x4cc)).is_none(), "bytes after the mapping are not relocations");
+
+    let mut bad_record = elf32_dynamic();
+    bad_record.put_u32(ELF32_DYNAMIC + 8 * 8 + 4, 16).put(ELF32_EH_FRAME + 10, &[8]);
+    let image = Image::parse(bad_record.0).unwrap();
+    assert!(warned(&image, Table::Relocations));
+    assert!(warned(&image, Table::Unwind));
+    assert_eq!(image.imports().len(), 0);
+    assert!(image.function_hints().iter().all(|h| h.source != HintSource::EhFrame));
 }

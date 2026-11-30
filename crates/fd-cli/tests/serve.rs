@@ -9,6 +9,10 @@ use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 
 use fd_pipeline::fd_project::json::{self as pjson, Json};
 
+#[allow(dead_code)]
+#[path = "../../fd-image/tests/support/synth.rs"]
+mod synth;
+
 /// A running `fast-decomp serve` or `mcp`.
 struct Client {
     child: Child,
@@ -94,6 +98,200 @@ fn run(dir: &Path, args: &[&str]) -> String {
         Command::new(env!("CARGO_BIN_EXE_fast-decomp")).current_dir(dir).args(args).output().expect("run");
     assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
     String::from_utf8(out.stdout).expect("UTF-8")
+}
+
+#[test]
+fn info_reports_the_windows_x86_abi() {
+    let dir = scratch("windows-x86-abi");
+    let image = include_bytes!("../../fd-pipeline/tests/fixtures/pe32-callback-restore.exe");
+    std::fs::write(dir.join("probe.exe"), image).expect("write the PE32 fixture");
+    let mut client = Client::start(&dir, &["serve", "probe.exe", "--no-project", "--jobs", "1"]);
+    let info = client.ok(r#"{"op":"info"}"#);
+    assert_eq!(str_of(&info, "abi"), "windows-x86");
+    client.finish();
+}
+
+#[test]
+fn win32_convention_labels_follow_evidence_and_project_changes_without_changing_calls() {
+    fn convention<'a>(result: &'a Json, callee: Option<&str>) -> Option<&'a Json> {
+        let record = if let Some(name) = callee {
+            let Some(Json::Array(callees)) = result.get("callees") else { panic!("expected callees") };
+            callees.iter().find(|c| c.get("name").and_then(Json::as_str) == Some(name)).expect(name)
+        } else {
+            result.get("signature").expect("signature")
+        };
+        record.get("convention")
+    }
+
+    let dir = scratch("win32-conventions");
+    std::fs::write(dir.join("probe.exe"), include_bytes!("fixtures/pe32-project-conventions.exe")).unwrap();
+    run(&dir, &["project", "init", "probe.exe"]);
+    let mut c = Client::start(&dir, &["serve", "probe.exe", "--jobs", "2"]);
+    let caller = r#"{"op":"decompile","function":"call_entries"}"#;
+    let before = c.ok(caller);
+    let text = str_of(&before, "text");
+    for (name, keyword, purge, expr) in [
+        ("c_entry", "__cdecl", 0, "c_entry(31, 11)"),
+        ("s_entry", "__stdcall", 8, "s_entry(37, 13)"),
+        ("f_entry", "__fastcall", 4, "f_entry(v1, 23, 43)"),
+    ] {
+        let sig = c.ok(&format!(r#"{{"op":"decompile","function":"{name}"}}"#));
+        for label in [convention(&sig, None), convention(&before, Some(name))] {
+            let label = label.expect(name);
+            assert_eq!(str_of(label, "name"), keyword);
+            assert_eq!(str_of(label, "status"), "likely");
+            assert_eq!(label.get("proven_purge").and_then(Json::as_u64), Some(purge));
+        }
+        assert!(
+            text.contains(&format!("{expr} /* {keyword} (likely; {purge}-byte callee purge proven) */;")),
+            "{text}"
+        );
+    }
+    for (name, expr) in [
+        ("t_entry", "t_entry(v1, 41, 17);"),
+        ("zero_entry", "zero_entry();"),
+        ("custom_entry", "custom_entry(29, /*in eax*/ 47);"),
+    ] {
+        let sig = c.ok(&format!(r#"{{"op":"decompile","function":"{name}"}}"#));
+        assert_eq!(convention(&sig, None), None, "{}", show(&sig));
+        assert_eq!(convention(&before, Some(name)), None, "{text}");
+        assert!(text.contains(expr), "{text}");
+    }
+    let unproven = r#"{"op":"decompile","function":"call_unknown"}"#;
+    let unknown_before = c.ok(unproven);
+    let unknown = c.ok(r#"{"op":"decompile","function":"unknown_entry"}"#);
+    assert_eq!(convention(&unknown, None), None, "{}", show(&unknown));
+    assert_eq!(convention(&unknown_before, Some("unknown_entry")), None);
+    assert!(str_of(&unknown_before, "text").contains("unknown_entry(17, 11, a1) /* stack effect unknown */"));
+
+    let token = c.ok(r#"{"op":"info"}"#).get("token").and_then(Json::as_u64).expect("token");
+    // Deliberately contradict the known cleanup of s_entry; for unknown_entry the cleanup remains
+    // unknown even though the new declaration appears to prescribe it.
+    c.ok(&format!(
+        concat!(
+            r#"{{"op":"annotate","records":["#,
+            r#"{{"func":"0x401009","sig":"int __cdecl s_entry(int lhs, int rhs)"}},"#,
+            r#"{{"func":"0x401014","sig":"int __thiscall t_entry(int *obj, int mask, int bias)"}},"#,
+            r#"{{"func":"{}","sig":"int __fastcall unknown_entry(int a, int b, void *target)"}}]}}"#,
+        ),
+        str_of(&unknown, "address")
+    ));
+    let changes = c.ok(&format!(r#"{{"op":"changes_since","token":{token}}}"#));
+    let Some(Json::Array(changed)) = changes.get("functions") else { panic!("expected changed functions") };
+    for caller in [&before, &unknown_before] {
+        assert!(
+            changed.iter().any(|f| str_of(f, "address") == str_of(caller, "address")),
+            "{}",
+            show(&changes)
+        );
+    }
+    let after = c.ok(caller);
+    for (name, keyword) in [("s_entry", "__cdecl"), ("t_entry", "__thiscall")] {
+        let label = convention(&after, Some(name)).expect(name);
+        assert_eq!(str_of(label, "name"), keyword);
+        assert_eq!(str_of(label, "status"), "asserted");
+        assert!(label.get("proven_purge").is_none());
+    }
+    assert_eq!(
+        str_of(&after, "text")
+            .replace(" /* __cdecl (asserted) */", " /* __stdcall (likely; 8-byte callee purge proven) */")
+            .replace(" /* __thiscall (asserted) */", ""),
+        text
+    );
+    let unknown_after = c.ok(unproven);
+    assert_eq!(
+        str_of(&unknown_after, "text").replace(" /* __fastcall (asserted) */", ""),
+        str_of(&unknown_before, "text")
+    );
+    let label = convention(&unknown_after, Some("unknown_entry")).expect("unknown_entry");
+    assert_eq!(str_of(label, "status"), "asserted");
+    assert!(label.get("proven_purge").is_none());
+    c.finish();
+}
+
+#[test]
+fn pe32_vtables_reports_only_validated_prefixes_and_pmds() {
+    use synth::{Bytes, PE32_BASE, Pe, PeSection, SCN_CODE, SCN_DATA, SCN_RDATA};
+
+    const TEXT: u32 = PE32_BASE + 0x1000;
+    const RDATA: u32 = PE32_BASE + 0x2000;
+    const DATA: u32 = PE32_BASE + 0x3000;
+    const COL: u32 = RDATA + 0x20;
+    let mut r = Bytes(vec![0; 0x100]);
+    for (at, words) in [
+        (0, &[COL, TEXT, TEXT + 1][..]),
+        (0x20, &[0, 0x24, (-8i32) as u32, DATA, RDATA + 0x50]),
+        (0x50, &[0, 2, 2, RDATA + 0x60]),
+        (0x60, &[RDATA + 0x70, RDATA + 0x90]),
+        (0x70, &[DATA, 1, 0, u32::MAX, 0, 0]),
+        (0x90, &[DATA + 0x20, 0, 0, 4, 8, 0x10]),
+        (0xb0, &[COL + 1, TEXT]),      // misaligned locator
+        (0xc0, &[RDATA + 0xf0, TEXT]), // truncated locator
+        (0xd1, &[COL, TEXT]),          // misaligned table
+        (0xf0, &[0, 0, 0, DATA]),
+    ] {
+        for (i, &v) in words.iter().enumerate() {
+            r.put_u32(at + 4 * i, v);
+        }
+    }
+    let mut d = Bytes(vec![0; 0x48]);
+    d.put(8, b".?AVDerived@@\0");
+    d.put(0x28, b".?AVBase@@\0");
+    d.put_u32(0x40, COL);
+    d.put_u32(0x44, TEXT); // writable table
+    let mut pe = Pe::new32(vec![
+        // TEXT is the PE entry; TEXT + 1 is in its first instruction, not a function.
+        PeSection::new(".text", 0x1000, SCN_CODE, vec![0xb8, 0x90, 0x90, 0x90, 0x90, 0xc3]),
+        PeSection::new(".rdata", 0x2000, SCN_RDATA, r.0),
+        PeSection::new(".data", 0x3000, SCN_DATA, d.0),
+    ]);
+    pe.entry_rva = 0x1000;
+    let dir = scratch("pe32-vtables");
+    std::fs::write(dir.join("probe.exe"), pe.build()).unwrap();
+    let args = ["vtables", "probe.exe", "--no-project", "--jobs", "1"];
+    let cli = run(&dir, &args);
+    let mut lines = cli.lines();
+    let header = lines.next().unwrap();
+    let row = lines.next().unwrap();
+    assert_eq!(lines.next(), None, "no malformed tables: {cli}");
+    let fields = header.split('\t').zip(row.split('\t')).collect::<Vec<_>>();
+    let field = |key| fields.iter().find(|&&(k, _)| k == key).unwrap().1;
+    assert_eq!(field("table"), "0x402004");
+    assert_eq!(field("class"), "Derived");
+    assert_eq!(field("evidence"), "msvc-pe32");
+    assert_eq!(field("locator"), "0x402020");
+    assert_eq!(field("subobject_offset"), "36");
+    assert_eq!(field("cd_offset"), "-8");
+    assert_eq!(
+        field("slot_prefix"),
+        r#"[{"target":"0x401000","function":"0x401000"},{"target":"0x401001","function":null}]"#
+    );
+    let Json::Array(bases) = pjson::parse(field("bases")).unwrap() else { panic!("expected bases") };
+    assert_eq!(bases.len(), 2);
+    assert_eq!(bases[0].get("static_offset").and_then(Json::as_u64), Some(0));
+    assert_eq!(str_of(&bases[1], "type_descriptor"), "0x403020");
+    assert_eq!(str_of(&bases[1], "class_raw"), ".?AVBase@@");
+    for (key, value) in [("mdisp", 0), ("pdisp", 4), ("vdisp", 8)] {
+        assert_eq!(bases[1].get(key).and_then(Json::as_u64), Some(value));
+    }
+    assert_eq!(bases[1].get("static_offset"), Some(&Json::Null));
+
+    let mut client = Client::start(&dir, &["serve", "probe.exe", "--no-project", "--jobs", "1"]);
+    let result = client.ok(r#"{"op":"vtables","class":"DERIVED","limit":1}"#);
+    let Some(Json::Array(rows)) = result.get("vtables") else { panic!("no vtables") };
+    assert_eq!(result.get("total").and_then(Json::as_u64), Some(1));
+    assert_eq!(result.get("next"), Some(&Json::Null));
+    assert_eq!(rows.len(), 1);
+    for (key, value) in fields {
+        assert_eq!(str_of(&rows[0], key), value, "{key}");
+    }
+    let classes = client.ok(r#"{"op":"classes"}"#);
+    assert_eq!(classes.get("total").and_then(Json::as_u64), Some(0));
+    client.finish();
+
+    let mut args = args.to_vec();
+    args.push("--no-class-metadata");
+    assert_eq!(run(&dir, &args).trim_end(), header);
 }
 
 /// The text of every function through the session, against the files of a fresh export of

@@ -294,6 +294,9 @@ impl Printer<'_> {
         if let Some(direct) = site.target {
             w!(out, " direct={direct}");
         }
+        if site.return_pop != 0 {
+            w!(out, " pop={}", site.return_pop);
+        }
         if site.noreturn {
             out.push_str(" noreturn");
         }
@@ -1079,6 +1082,13 @@ impl<'t, 'f> Parser<'t, 'f> {
             if cur.eat_word("direct") {
                 cur.expect("=")?;
                 site.target = Some(Va(cur.number("an address")?));
+            } else if op == Op::Return && cur.eat_word("pop") {
+                cur.expect("=")?;
+                let at = *cur;
+                let Ok(pop) = u16::try_from(cur.number("return cleanup bytes")?) else {
+                    return at.error("return cleanup exceeds 16 bits");
+                };
+                site.return_pop = pop;
             } else if cur.eat_word("noreturn") {
                 site.noreturn = true;
             } else if cur.eat_word("mem") {

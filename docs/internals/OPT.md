@@ -307,8 +307,8 @@ under premise P5; [DATA.md](DATA.md) section 1 has the pipeline's answers and th
 | `load c` → the constant the memory holds at `c` | `c` constant; width a multiple of 8, at most 128 bits; the memory answers (`SimplifyStats::loads_folded`) |
 | `call c` / `tailcall c` → static target `c` | `c` pointer-sized constant, no target yet (`SimplifyStats::calls_made_direct`; no trace change) |
 
-`fd_opt::equiv::EquivChecker::fixed_memory()` gives both sides the true bytes at the folded
-addresses (restored after every effect), so that a wrong fold is a difference.
+`fd_opt::equiv::EquivChecker::fixed_memory()` gives both sides the true, read-only bytes at the
+folded addresses, so that a wrong fold is a difference.
 
 **Control flow** (`control-flow`, `trap`)
 

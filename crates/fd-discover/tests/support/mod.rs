@@ -12,12 +12,13 @@ use iced_x86::{
 };
 
 /// The noreturn predicates the pipeline passes: `fd-libdata`'s catalogue for the image's ABI.
-pub fn library(image: &Image) -> &'static fd_libdata::Library {
-    fd_libdata::Library::for_abi(match image.abi() {
+fn library(image: &Image) -> Option<&'static fd_libdata::Library> {
+    Some(fd_libdata::Library::for_abi(match image.abi() {
         fd_image::Abi::Win64 => fd_libdata::Abi::Win64,
         fd_image::Abi::SysV => fd_libdata::Abi::SysV,
         fd_image::Abi::Darwin => fd_libdata::Abi::DarwinArm64,
-    })
+        fd_image::Abi::Win32 | fd_image::Abi::SysV32 => return None,
+    }))
 }
 
 /// What a test changes about the default options.
@@ -41,8 +42,13 @@ impl Default for Setup<'_> {
 /// Discovery with the library's noreturn knowledge, as the pipeline runs it.
 pub fn run_setup(image: &Image, setup: Setup<'_>) -> Program {
     let lib = library(image);
-    let noreturn_import = |name: &str, library: Option<&str>| lib.is_noreturn(name, library);
-    let noreturn_symbol = |name: &str| lib.is_noreturn_symbol(name);
+    let noreturn_import = |name: &str, library: Option<&str>| {
+        lib.map_or_else(
+            || fd_discover::default_noreturn_import(name, library),
+            |lib| lib.is_noreturn(name, library),
+        )
+    };
+    let noreturn_symbol = |name: &str| lib.is_some_and(|lib| lib.is_noreturn_symbol(name));
     let options = Options {
         noreturn_import: &noreturn_import,
         noreturn_symbol: Some(&noreturn_symbol),
@@ -52,8 +58,9 @@ pub fn run_setup(image: &Image, setup: Setup<'_>) -> Program {
         unproven_tables: setup.unproven_tables,
         pointer_scan: setup.pointers,
         gap_scan: setup.gaps,
+        ..Options::default()
     };
-    discover(image, &options).expect("x86-64 image")
+    discover(image, &options).expect("x86 image")
 }
 
 pub fn run(image: &Image) -> Program {
@@ -108,6 +115,30 @@ pub fn mini_elf(text: &[u8], rodata: &[u8], data: &[u8], entry: u64) -> Image {
         file[64 + 56 * i..64 + 56 * (i + 1)].copy_from_slice(ph);
     }
     Image::parse(file).expect("mini ELF loads")
+}
+
+/// The same mappings as [`mini_elf`], in a static ELF32 i386 executable with no section table.
+pub fn mini_elf32(text: &[u8], rodata: &[u8], data: &[u8], entry: u64) -> Image {
+    let segments = [(text, TEXT, 5), (rodata, RODATA, 4), (data, DATA, 6)];
+    let mut file = vec![0; 0x1000];
+    let mut phdrs = Vec::new();
+    for (bytes, va, flags) in segments.into_iter().filter(|(bytes, _, _)| !bytes.is_empty()) {
+        let offset = file.len() as u32;
+        file.extend_from_slice(bytes);
+        file.resize(file.len().next_multiple_of(0x1000), 0);
+        phdrs.extend(
+            [1u32, offset, va as u32, va as u32, bytes.len() as u32, bytes.len() as u32, flags, 0x1000]
+                .into_iter()
+                .flat_map(u32::to_le_bytes),
+        );
+    }
+    let mut header = b"\x7fELF\x01\x01\x01\0\0\0\0\0\0\0\0\0".to_vec();
+    header.extend([2u16, 3].into_iter().flat_map(u16::to_le_bytes)); // ET_EXEC, EM_386
+    header.extend([1u32, entry as u32, 52, 0, 0].into_iter().flat_map(u32::to_le_bytes));
+    header.extend([52u16, 32, (phdrs.len() / 32) as u16, 40, 0, 0].into_iter().flat_map(u16::to_le_bytes));
+    file[..52].copy_from_slice(&header);
+    file[52..52 + phdrs.len()].copy_from_slice(&phdrs);
+    Image::parse(file).expect("mini ELF32 loads")
 }
 
 /// Where [`mini_pe`] maps its code: the image base plus 0x1000.
@@ -257,7 +288,21 @@ pub fn asm_at(
     base: u64,
     build: impl FnOnce(&mut CodeAssembler) -> Result<Vec<CodeLabel>, IcedError>,
 ) -> (Vec<u8>, Vec<u64>) {
-    let mut a = CodeAssembler::new(64).expect("assembler");
+    asm_mode(64, base, build)
+}
+
+pub fn asm32(
+    build: impl FnOnce(&mut CodeAssembler) -> Result<Vec<CodeLabel>, IcedError>,
+) -> (Vec<u8>, Vec<u64>) {
+    asm_mode(32, TEXT, build)
+}
+
+fn asm_mode(
+    bits: u32,
+    base: u64,
+    build: impl FnOnce(&mut CodeAssembler) -> Result<Vec<CodeLabel>, IcedError>,
+) -> (Vec<u8>, Vec<u64>) {
+    let mut a = CodeAssembler::new(bits).expect("assembler");
     let labels = build(&mut a).expect("instructions encode");
     let result =
         a.assemble_options(base, BlockEncoderOptions::RETURN_NEW_INSTRUCTION_OFFSETS).expect("assembles");
@@ -289,6 +334,7 @@ pub fn ends(graph: &FuncGraph) -> Vec<(u64, BlockEnd)> {
 /// is followed by bytes that do not decode, and blocks of one function do not overlap (the
 /// builder validates that). Returns every instruction start.
 pub fn check_graphs(image: &Image, program: &Program) -> BTreeSet<u64> {
+    let bits = image.arch().x86_bitness().expect("x86 image");
     let mut starts = BTreeSet::new();
     let mut builder = FuncGraphBuilder::new();
     let mut graph = FuncGraph::new();
@@ -306,7 +352,7 @@ pub fn check_graphs(image: &Image, program: &Program) -> BTreeSet<u64> {
             let bytes =
                 image.bytes_from(block.start.0).unwrap_or_else(|| panic!("{:#x} unmapped", block.start.0));
             assert!(bytes.len() >= len, "block {:#x} runs past its mapping", block.start.0);
-            let mut decoder = Decoder::with_ip(64, &bytes[..len], block.start.0, DecoderOptions::NONE);
+            let mut decoder = Decoder::with_ip(bits, &bytes[..len], block.start.0, DecoderOptions::NONE);
             while decoder.can_decode() {
                 let at = decoder.ip();
                 let instruction = decoder.decode();
@@ -316,7 +362,7 @@ pub fn check_graphs(image: &Image, program: &Program) -> BTreeSet<u64> {
             assert_eq!(decoder.ip(), block.end.0, "block {:#x} does not end on a boundary", block.start.0);
             if block.end_kind == BlockEnd::Invalid {
                 let rest = &bytes[len..];
-                let next = Decoder::with_ip(64, rest, block.end.0, DecoderOptions::NONE).decode();
+                let next = Decoder::with_ip(bits, rest, block.end.0, DecoderOptions::NONE).decode();
                 assert!(next.is_invalid(), "{:#x}: Invalid block followed by valid code", block.end.0);
             }
         }

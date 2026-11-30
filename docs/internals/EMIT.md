@@ -197,7 +197,7 @@ value, zero for bit counts) and are tested against `fd_ir::eval` by compiling th
 | `IndirectJump` | `__indirect_jump(target, /*rax*/ v1, ..);` |
 | `Undef` | `__undef64()` (a value nobody defines; one per use) |
 | `undef.clobber r` | `__clobbered_rcx` (what a call left in `rcx`, premise P1) |
-| a fact's argument without a value | `__noarg` (a register or stack position the callee does not read, `UnsetArg::noarg` for a stack one; the same name everywhere, defined in the prelude as `__undef64()`: it names no variable and no register, so it reads as no value of the caller), `__unset(stack_10)` (a stack argument no store of the function writes); a stack argument that is a frame slot's content at the call (`UnsetArg::slot`: no single store reaches it, or a tail call's own incoming argument) prints as that slot's variable (`local_20`, a stack parameter `a5`), a load of the slot in the statement tree |
+| a fact's argument without a value | `__noarg` (a register or stack position the callee does not read, `UnsetArg::noarg` for a stack one; the same name everywhere, defined in the prelude as `__undef64()`: it names no variable and no register, so it reads as no value of the caller), `__unset(stack_10)` (a stack argument no store of the function writes); a stack argument that is a frame slot's content at the call (`StackArgLoad::Frame`: no single store reaches it, or a tail call's own incoming argument) prints as that slot's variable (`local_20`, a stack parameter `a5`), a load of the slot in the statement tree; `StackArgLoad::CallSpWord` lowers to a word load from the call's ESP snapshot, without showing ESP as a separate argument |
 | `Trap`, `TrapIf` | `__trap("ud");`, `if (c) __trap("de");` |
 | `Unreachable` | `__unreachable();`, or `/* does not return */` after a `noreturn` call |
 | a `likely` fact | a call whose argument list is a guess: `/* likely */` after it; the signature's and the declarations' heuristic facts: one line under the address line, `// likely: the result; parameter a2; the types of 3 variables (heuristic)` |
@@ -446,6 +446,11 @@ the same program: each narrowed argument and result operand of a site becomes
 
 ### Hidden snapshot entries
 
+When an IA-32 call may read a callee-saved register and the callee's return loads for that
+register depend on unknown stack cleanup, the call shows the snapshot value as `/*in reg*/ value`.
+This is a machine input, not a recovered source parameter. It does not equate the input with
+`/*out reg*/` or establish cleanup.
+
 A snapshot entry the text leaves out is **no use** of its value: the needed-instruction marking
 (section 3) does not count it, so a value only hidden entries read gets no variable, no assignment
 and no declaration, and neither do the block parameters it reaches, their edge arguments and the pure
@@ -517,6 +522,13 @@ printed `*(uint8_t *)a8`: a load through the parameter's value (46 parameters in
 a stripped `sqlite-gcc-O2` export, 157 in 101 of `sqlite-pe-O2.exe`, 35 in 25 of
 `lua-pe-O2.exe`; none now).
 
+For an IA-32 EDX:EAX result, `__regs_t` holds EAX in `.reg[0]` and EDX in `.reg[1]`. A call
+that uses one word projects that field. A call that uses both evaluates the callee once and
+unpacks the words with `__unpack_regs`. An exact frame address passed to a call can share
+storage with adjacent, directly accessed IA-32 locals, stopping at a gap or a private slot.
+The resulting object's layout preserves the relative offsets. Callee access bounds remain
+unknown.
+
 ## 7. Verification
 
 - **AST vs IR (`check_ast`, `AstChecker`).** Lowers the function, then for each seed runs
@@ -533,6 +545,9 @@ a stripped `sqlite-gcc-O2` export, 157 in 101 of `sqlite-pe-O2.exe`, 35 in 25 of
   the run is a difference, not a run compared up to the cut. `AstInterp` executes `goto` into
   nested statements by resuming along the path to the label. This checks out-of-SSA copies,
   inlining across effects and the mapping of the region tree; it does not check the printer.
+  For declared IA-32 register pairs, a structural check requires both words on each return
+  before the reference snapshot is narrowed. A linked fixture also compiles and runs the
+  printed pair, forwarding calls and word projections (`fd-pipeline/tests/ia32_return_pair.rs`).
 - **Definite assignment (`check_assigned`, part of `check_ast`).** The AST interpreter starts
   every variable that is not an input at zero, so a read no assignment reaches runs without a
   difference. The check is a forward "must" analysis over the printed tree, as C runs it

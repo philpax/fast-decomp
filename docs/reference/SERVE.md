@@ -68,6 +68,7 @@ depends on what changed (`invalidate::diff` of the records, fingerprints of the 
 | a function's or global's `name` | the name table (from a kept copy of the image's own names: the demangling is not redone), the class types (slot names) | the functions whose names changed (numbering included: `_2` suffixes), their callers, the users of their address, the virtual calls through their slots and the other functions of those slots, the methods their virtual calls reach, their funclets and parents; a global's users |
 | a `comment`, a `line` comment, a parameter's or frame object's `name` | nothing | that function |
 | a `sig`, a parameter's `type`, a global's `type`, a field record, `types.h` | the class types (project fields of classes), the anchors of every function and the project pass's tags, from the kept anchor records, bottom-up over the kept schedule (0.16 s on Godot) | every function whose anchor key changed: the callees' anchors it sees, which structure each of its views prints as (with that structure's fingerprint: its leaves, offsets, spelled types, enumerators), the project pass's tags, the project's field names of its views' classes; and every function whose own records name a type whose fingerprint changed |
+| a Windows x86 `sig` changes its explicit convention | no new machine facts | the discovered callers, whose call comments may change |
 
 Nothing of it changes discovery, a summary, the IR, the class model, the data index or the second
 pass's inputs (PROJECT.md section 9): those stay. The marked functions are confirmed lazily:
@@ -118,7 +119,7 @@ Operations (`{"op": "help"}` prints this table with every parameter):
 | `disasm` | `function`/`address`, window | `text` |
 | `xrefs` | one of `address`, `function`, `string`, `class`, `global` (name or address); paging | rows `direction function name address kind widths target` (`xrefs`) |
 | `strings` | `grep` (substring, ASCII case ignored) or `regex`, `referenced`; paging | rows of `strings.tsv` with the functions using each |
-| `globals`, `classes`, `vtables` | `name` / `name` / `class`; paging | rows of `globals.tsv`, `classes.tsv`, `vtables.tsv` |
+| `globals`, `classes`, `vtables` | `name` / `name` / `class`; paging | rows of `globals.tsv`, `classes.tsv`, `vtables.tsv` (PE32: RTTI evidence rows from [`vtables`](CLI.md#vtables)) |
 | `class` | `name` or `id` | the `class` page |
 | `callers`, `callees` | `function`/`address`, `depth` (default 1), `limit` | breadth first: `address name depth kind from` |
 | `common_refs` | `refs`: 2 to 8 of `{"function"}`, `{"address"}`, `{"string"}`, `{"global"}`, `{"class"}` | the functions referencing all of them |
@@ -129,7 +130,9 @@ Operations (`{"op": "help"}` prints this table with every parameter):
 
 Listings that are tab-separated files on the command line (`xrefs`, `strings`, `globals`,
 `classes`, `vtables`) are rows of objects with the files' column names (`-` is `null`), from the
-same code. Name and string searches use texts built once (`search.rs`: every name form
+same code. The PE32 `vtables` query also mirrors its CLI columns: `slot_prefix` and `bases` are
+strings containing JSON arrays, and paging is by address point. Name and string searches use
+texts built once (`search.rs`: every name form
 lower-cased, again after a change of names; every string's text) and `str::find`; regular
 expressions are `regex-lite`'s (linear time: a long-lived process takes patterns from agents).
 

@@ -1,6 +1,6 @@
 # fd-image: loaded images
 
-`fd-image` turns a PE32+ x86-64, ELF64 x86-64 or Mach-O arm64 file into one `Image`: the file bytes
+`fd-image` turns an i386 PE32 or ELF32, x86-64 PE32+ or ELF64, or Mach-O arm64 file into one `Image`: the file bytes
 (memory-mapped) plus compact tables built once at load. It decodes no instruction (beyond three fixed
 stub byte patterns), executes nothing and applies no relocation: **every address is a virtual address
 at the image's preferred base**. This page is the contract for consumers; `crates/fd-image/src` has the
@@ -12,7 +12,7 @@ for w in image.warnings() { eprintln!("{w}"); }
 ```
 
 - `Err(LoadError::Unsupported { found })`: a recognised file of another kind; `found` names it
-  (`PE32 (32-bit) image for x86`, `ELF32 (ARM)`, `Mach-O 64-bit for x86_64`, `ar archive (static library)`…).
+  (`PE32+ image for x86`, `ELF32 for ARM`, `Mach-O 64-bit for x86_64`, `ar archive (static library)`…).
 - `Err(LoadError::Malformed { what, at })`: the headers that locate the mappings are unusable.
 - `Ok(image)` otherwise, with `image.warnings()` listing every optional table that was skipped or cut
   short (`LoadWarning { table, what, at, count }`; repeats of one warning are counted, at most 64
@@ -25,7 +25,7 @@ for w in image.warnings() { eprintln!("{w}"); }
 
 | Accessor | Content |
 | --- | --- |
-| `format()`, `arch()`, `abi()` | `Pe`/`Elf`/`MachO`; `X86_64`/`Aarch64`; `Win64`/`SysV`/`Darwin` |
+| `format()`, `arch()`, `abi()` | `Pe`/`Elf`/`MachO`; `X86`/`X86_64`/`Aarch64`; `Win32`/`SysV32`/`Win64`/`SysV`/`Darwin` |
 | `toolchain()` | `Toolchain { compiler, evidence }`: the compiler family (`Msvc`, `Gnu`, `Unknown`) and what in the file says so; see *Compiler family* |
 | `image_base()` | PE `ImageBase`; lowest `PT_LOAD` page of an ELF (0 for PIE); address of the Mach-O header |
 | `entry_points()`, `entry()` | `EntryPoint { va, kind }` in file order, `Main` first; no duplicates |
@@ -52,17 +52,17 @@ not UTF-8 is cut at its first invalid byte. ELF `.symtab` names of versioned sym
 
 ### What each format contributes
 
-| | PE32+ | ELF64 | Mach-O arm64 |
+| | PE32 / PE32+ | ELF32 / ELF64 | Mach-O arm64 |
 | --- | --- | --- | --- |
 | Mappings | headers (read-only, up to the first section) + one per section | one per `PT_LOAD`, split where `PT_GNU_RELRO` applies | one per segment with access rights (`__PAGEZERO` is not mapped) |
 | Sections | section table; `/N` long names resolved | `SHF_ALLOC` sections only | every section of every segment; `segment` is set |
 | Entry points | `AddressOfEntryPoint` (`Main`), TLS callbacks | `e_entry`, `DT_INIT`, `DT_FINI`, `DT_PREINIT/INIT/FINI_ARRAY` elements (`.init_array`/`.fini_array` sections when there is no dynamic segment) | `LC_MAIN` (or `LC_UNIXTHREAD` pc), `__mod_init_func`/`__mod_term_func` pointers, `S_INIT_FUNC_OFFSETS` |
 | Symbols | COFF symbol table when present (mingw/GNU ld); named exports | `.symtab` and `.dynsym` (both: a symbol in both tables appears twice, `.symtab` first) | `LC_SYMTAB` defined symbols |
-| Imports | import directory, delay-import directory (`delay`) | `JUMP_SLOT`, `GLOB_DAT`, `COPY` (`data_copy`) and `R_X86_64_64` against undefined symbols; library and version from `DT_VERNEED` | bind and lazy-bind opcodes, or chained-fixup binds; else the indirect symbol table |
+| Imports | import directory, delay-import directory (`delay`) | `JUMP_SLOT`, `GLOB_DAT`, `COPY` (`data_copy`) and `R_386_32` or `R_X86_64_64` against undefined symbols; library and version from `DT_VERNEED` | bind and lazy-bind opcodes, or chained-fixup binds; else the indirect symbol table |
 | Stubs | none (IAT thunks are found by discovery through `import_by_slot`) | entries of `.plt`, `.plt.sec`, `.plt.got`, `.plt.bnd` | entries of `S_SYMBOL_STUBS` sections |
 | Exports | export directory, forwarders, ordinal-only entries | defined non-local `.dynsym` symbols with default or protected visibility | export trie (incl. re-exports); without a trie, external defined symbols |
-| Pointer slots | `DIR64` base relocations | `R_X86_64_RELATIVE`, `DT_RELR`, `R_X86_64_64` against defined symbols | rebase opcodes, or chained-fixup rebases |
-| Function hints | `.pdata` (`Pdata`), guard CF function table (`CfGuard`), function symbols | `.eh_frame` FDEs (`EhFrame`), function symbols, IRELATIVE resolvers | `LC_FUNCTION_STARTS`, function symbols |
+| Pointer slots | `HIGHLOW` (PE32) and `DIR64` (PE32+) base relocations | relative relocations, `DT_RELR`, absolute relocations against defined symbols | rebase opcodes, or chained-fixup rebases |
+| Function hints | `.pdata` (`Pdata`) and guard CF function table (`CfGuard`) on PE32+, function symbols on both | `.eh_frame` FDEs (`EhFrame`), function symbols, IRELATIVE resolvers | `LC_FUNCTION_STARTS`, function symbols |
 | Data ranges | data directories and the tables they name, when inside executable sections | none | `LC_DATA_IN_CODE` |
 | Debug pointers | CodeView RSDS; `has_dwarf` if a `.debug_info` section | `NT_GNU_BUILD_ID`, `.gnu_debuglink`, `has_dwarf` | `LC_UUID`; `has_dwarf` if a `__DWARF` segment |
 | TLS | TLS directory | `PT_TLS` | not described |
@@ -129,10 +129,10 @@ file-backed part of its mapping (what a decoder may consume), `None` in zero-fil
 
 1. an import slot or an ifunc slot → `None` (the value exists only at run time);
 2. a pointer slot → its `target`;
-3. anything else → the raw 8 bytes.
+3. anything else → the raw pointer-sized word.
 
-Use it, not `read_u64`, for anything that may be a pointer: the raw bytes of an ELF `RELA` slot are
-unspecified and those of a Mach-O chained fixup are chain metadata. A slot can be both a pointer slot and
+Use `read_pointer` for values that may be pointers. The raw bytes of an ELF `RELA` slot are
+unspecified, and those of a Mach-O chained fixup are chain metadata. A slot can be both a pointer slot and
 an import slot (Mach-O lazy pointers, PE delay-load IAT entries, which start out pointing at the binding
 helper): it reads as an import, and stays in `pointer_slots()` because the helper code it points to is
 reachable only through it.
@@ -179,12 +179,15 @@ symbol. `import_by_slot(va)` resolves `call [rip+slot]`, `jmp [rip+slot]` and GO
 
 - **ELF**: every 8-byte-aligned entry of a PLT section that is
   `[endbr64] [bnd] jmp qword ptr [rip+disp32]` whose target slot is an import slot. PLT0, the
-  lazy-binding entries of an IBT `.plt` and IRELATIVE entries are not stubs. Needs section headers (the
+  lazy-binding entries of an IBT `.plt` and IRELATIVE entries are not stubs. The i386 forms use
+  `endbr32` and jump through an absolute slot or one relative to EBX as established by `DT_PLTGOT`.
+  This needs section headers (the
   section names); a file without them has slots but no stubs.
 - **Mach-O**: every entry of an `S_SYMBOL_STUBS` section. The slot is decoded from
   `adrp xN; ldr x16, [xN, #off]` (or `adrp; add; ldr` on arm64e); if that fails the indirect symbol table
   names the symbol.
-- **PE**: none; `jmp [rip+IAT]` thunks live anywhere in `.text` and are classified by discovery.
+- **PE**: discovery classifies jumps through IAT entries in `.text`, absolute on i386 and
+  RIP-relative on x86-64.
 
 `import_by_stub(va)` matches the first byte of a stub only. An import has at most one `stub` field;
 `import_stubs()` lists every `(stub, import)` pair.
@@ -208,7 +211,9 @@ Special cases, all visible in the record:
 the preferred base. Sources are listed in the table above. An `R_X86_64_64` relocation against a symbol
 the image defines counts (target = symbol + addend); interposition by another module is ignored, as for
 `defined_at`. A non-PIE ELF and a PE without `.reloc` have no pointer slots: their data holds plain
-absolute pointers, which `read_pointer` returns from the raw bytes.
+absolute pointers, which `read_pointer` returns from the raw bytes. This reads an image-width
+word (four bytes in IA-32) and honors relocations, imports, and ifunc slots. `read_u64` always
+reads eight raw bytes.
 
 ## Function hints
 
@@ -279,15 +284,18 @@ exercised. `FD_IMAGE_MUTATION_ROUNDS=150000` runs the same with 1.8 million muta
 
 ## Not parsed
 
-- Anything but the three targets: PE32, PE for other machines, ELF32, big-endian or non-x86-64 ELF,
-  `ET_REL`/`ET_CORE`, Mach-O x86-64/32-bit/`MH_OBJECT`/dSYM/kernel collections, archives.
+- Other PE and ELF machines, big-endian ELF, x32 ABI, `ET_REL`/`ET_CORE`, Mach-O
+  x86-64/32-bit/`MH_OBJECT`/dSYM/kernel collections, and archives.
 - Debug information (PDB, DWARF, STABS), demangling, strings, instruction decoding, PE thunk discovery.
 - PE: resources, bound imports, CLR metadata, certificates, the rich header, base relocation types other
-  than `DIR64`, load-config fields other than the cookie and the guard function table, unwind codes,
-  VA-based (pre-2001) delay-import descriptors. Of the MSVC exception data (`msvc_eh.rs`) only what
-  names funclets: try ranges, IP-to-state maps (validated, not exposed), catch types and
-  continuation addresses are not exposed; gcc's LSDA behind `__gxx_personality_seh0` is not read.
-- ELF: `REL` tables (x86-64 uses `RELA`), Android packed relocations, `SHN_XINDEX`, version definitions,
+  than `DIR64` and `HIGHLOW`, and VA-based delay-import descriptors in PE32+. The PE32 load config
+  supplies a validated security-cookie address. PE32+ also exposes guard CF metadata. The PE32
+  VC8 exception parser seeds validated unwind-only transfers. `pe32_cxx_catches(parent)` lists
+  validated catch-all targets and state bounds for an EBP-framed registration; it does not recover
+  catch regions or seed discovery. PE32 exception directories are unavailable. The PE32+ MSVC parser
+  (`msvc_eh.rs`) names funclets but does not expose try ranges, IP-to-state maps, catch types or
+  continuation addresses. GCC's LSDA behind `__gxx_personality_seh0` is not read.
+- ELF: Android packed relocations, `SHN_XINDEX`, version definitions,
   TLS relocations (their slots read as raw bytes), `.gnu_debugdata`, compressed sections, PLT stubs of
   files without section headers.
 - Mach-O: weak-bind opcodes (coalescing of weak definitions), threaded binds (early arm64e), compressed

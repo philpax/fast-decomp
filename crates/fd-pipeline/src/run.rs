@@ -246,7 +246,7 @@ impl Session {
         }
         let changed: Mutex<Vec<Rerun>> = Mutex::new(Vec::new());
         let workers = self.threads();
-        let slots: Vec<Mutex<Worker>> = (0..workers).map(|_| Mutex::new(Worker::new())).collect();
+        let slots: Vec<Mutex<Worker>> = (0..workers).map(|_| Mutex::new(self.new_worker())).collect();
         let failure: Mutex<Option<io::Error>> = Mutex::new(None);
         self.pool().install(|| {
             list.par_iter().for_each(|(id, tags)| {
@@ -352,7 +352,7 @@ impl Session {
         let shared: &dyn Sink = &*sink;
         let slots: Vec<Mutex<Slot>> = (0..workers)
             .map(|_| {
-                Mutex::new(Slot { worker: Worker::new(), diagnostics: Vec::new(), busy: Duration::ZERO })
+                Mutex::new(Slot { worker: self.new_worker(), diagnostics: Vec::new(), busy: Duration::ZERO })
             })
             .collect();
         let summaries: Vec<OnceLock<Summary>> = (0..n).map(|_| OnceLock::new()).collect();
@@ -527,7 +527,7 @@ impl Session {
             }
             if let Some(cell) = demand_records.get(id.index()) {
                 let kinds = output.types.map_or(&[][..], |t| &t.calls[..]);
-                let record = DemandRecord::new(
+                let mut record = DemandRecord::new(
                     self.program(),
                     output.uses,
                     output.guesses,
@@ -536,6 +536,7 @@ impl Session {
                     output.demand_sensitive,
                     kinds,
                 );
+                record.pair_dependencies = output.pair_dependencies.into();
                 let _ = cell.set(record);
             }
             if let Some(record) = output.types.and_then(TypeRecord::of) {
@@ -661,27 +662,54 @@ impl Session {
             // their callees' parameters are known.
             let presented_reruns =
                 demand::presented_reruns(self.abi(), &schedule, &summaries, &all, &extra_params);
-            // The callers of a function that gained passed-on parameters print them: their
-            // second texts see its summary with those parameters, and each is processed again.
+            // Caller use can settle an otherwise ambiguous IA-32 high word. Publish the
+            // presentation override before rerunning its callers so each projects the same pair.
+            let abi = self.abi();
+            let high = (abi.stack_slot_bytes == 4).then(|| abi.int_results.get(1).copied()).flatten();
+            let pairs = high.map(|_| demand::return_pairs(self.program(), &summaries, &all, &demands));
+            let gained_pair = |f: usize| {
+                pairs.as_ref().is_some_and(|pairs| pairs[f])
+                    && summaries[f].get().is_some_and(|s| s.result.high.is_none())
+            };
+            // Callers of a function that gained parameters or a high word use the updated summary.
             gained_summaries = (0..n)
-                .filter(|&f| extra_params[f] != 0)
+                .filter(|&f| extra_params[f] != 0 || gained_pair(f))
                 .filter_map(|f| {
                     let mut summary = *summaries[f].get()?;
                     let gained = extra_params[f];
                     summary.params.present |= gained;
                     summary.params.likely |= gained;
                     summary.params.extra &= !gained;
+                    if gained_pair(f) {
+                        let result = &mut summary.result;
+                        result.kind = fd_analysis::interface::ResultKind::Value;
+                        result.reg = abi.int_results.first().copied();
+                        result.high = high;
+                        result.bits = 32;
+                        result.weak = false;
+                        result.evidence = if demands[f].high == ResultDemand::UsedProven {
+                            fd_analysis::interface::Evidence::Proven
+                        } else {
+                            fd_analysis::interface::Evidence::Likely
+                        };
+                    }
                     Some((FuncId::from_u32(f as u32), summary))
                 })
                 .collect();
             let mut calls_gained = vec![false; n];
-            if !gained_summaries.is_empty() {
+            if !gained_summaries.is_empty() || high.is_some() {
                 for (f, record) in all.iter().enumerate() {
                     let Some(record) = record else { continue };
-                    calls_gained[f] = record
-                        .uses
-                        .iter()
-                        .any(|&(callee, _)| extra_params.get(callee.index()).is_some_and(|&e| e != 0));
+                    let own = schedule.component_of(FuncId::from_u32(f as u32));
+                    calls_gained[f] = record.uses.iter().any(|&(callee, _)| {
+                        let c = callee.index();
+                        extra_params[c] != 0
+                            || gained_pair(c)
+                            || (high.is_some()
+                                && own.is_some()
+                                && schedule.component_of(callee) == own
+                                && summaries[c].get().is_some_and(|s| s.result.high.is_some()))
+                    });
                 }
             }
             // Per function, its demand and whether it has virtual calls' arguments (`None`: not
@@ -707,7 +735,8 @@ impl Session {
                         0 => d.int == ResultDemand::Unused && d.vec == ResultDemand::UsedProven,
                         _ => d.vec == ResultDemand::Unused && d.int == ResultDemand::UsedProven,
                     })
-                    .map(|(_, d)| d);
+                    .map(|(_, d)| d)
+                    .or_else(|| gained_pair(f).then_some(demands[f]));
                 // Kind demand where the function's own evidence decided nothing.
                 let summary = summaries[f].get().filter(|_| all[f].is_some())?;
                 let kinds = demand::new_kinds(self.abi(), summary, kinds[f]);

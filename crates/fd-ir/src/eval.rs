@@ -591,6 +591,31 @@ fn eval_wide(op: Op, sub: Sub, ty: Ty, aux: u32, a: &Value, b: &Value, c: &Value
             };
             clamped.trunc(ty)
         }
+        Op::X87MulM32 | Op::X87AddM32 => {
+            use crate::x87_arith::{Arithmetic, pack_x87_arithmetic_m32};
+            let mut raw = [0; 10];
+            a.write_le_bytes(&mut raw);
+            let st0 = (!c.bit(16)).then_some(raw);
+            let arithmetic = if op == Op::X87AddM32 { Arithmetic::Add } else { Arithmetic::Mul };
+            let result = pack_x87_arithmetic_m32(arithmetic, st0, b.low_u64() as u32, c.low_u64() as u16);
+            Value::from_u128(ty, result)
+        }
+        Op::X87StoreM32 => {
+            let mut raw = [0; 10];
+            a.write_le_bytes(&mut raw);
+            let control = b.low_u64() as u16;
+            let result = crate::eval_x87_store_m32((!c.bit(0)).then_some(raw), control);
+            let mut status = result.raised | (u16::from(result.rounded_up) << 9);
+            if result.raised & !control & 0x3f != 0 {
+                status |= 0x8080; // ES and B
+            }
+            Value::new(
+                ty,
+                u64::from(result.bits.unwrap_or(0))
+                    | (u64::from(status) << 32)
+                    | (u64::from(result.bits.is_some()) << 48),
+            )
+        }
         Op::Extract => a.extract(aux, ty),
         Op::Insert => a.insert(aux, b),
         Op::Concat => Value::concat(a, b),

@@ -189,6 +189,9 @@ fn references_path(bytes: &[u8], va: u64, paths: &PathRuns, absolute: bool) -> b
 
 /// The functions whose bytes reference a path run, by id.
 pub fn prescan(view: &View<'_>, program: &Program, paths: &PathRuns) -> Vec<FuncId> {
+    if view.arch() != fd_image::Arch::X86_64 {
+        return Vec::new();
+    }
     if paths.bounds.is_none() {
         return Vec::new();
     }
@@ -564,6 +567,9 @@ pub fn walk(
     conv: Convention,
     functions: &[FuncId],
 ) -> Vec<Site> {
+    if view.arch() != fd_image::Arch::X86_64 {
+        return Vec::new();
+    }
     let absolute = absolute_addresses(view);
     let per_function: Vec<Vec<Site>> = functions
         .par_iter()

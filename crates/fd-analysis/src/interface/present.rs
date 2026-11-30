@@ -1,18 +1,22 @@
 //! The presentation: parameters, per-call arguments and results (INTERFACE.md section 3). Nothing
 //! here changes the IR or the summary's sound sets.
 
-use fd_ir::{AbiDesc, Block, Cfg, Function, Inst, Op, RegId, RegSet, UndefReason};
+use fd_ir::{AbiDesc, Block, Cfg, Function, Inst, MemEffect, Op, RegId, RegSet, UndefReason, UnknownReason};
 
 use super::exits::{Exits, Walk};
-use super::format::{printf_args, scanf_args};
-use super::reads::{LIKELY, RESULT, Relevance, SEMANTIC, callee_read_bits};
+use super::format::{printf_args, printf_word_args, scanf_args};
+use super::reads::{
+    CUSTOM_INPUT, LIKELY, OPAQUE_LOAD_USE, PRIMARY_RESULT, RESULT, Relevance, SEMANTIC, callee_read_bits,
+};
 use super::{
     Arg, CallArgs, Callee, CalleeKind, EXTRA_CALL, EXTRA_INDIRECT_CALL, EXTRA_JUMP, EXTRA_OTHER,
     EXTRA_TAIL_CALL, Evidence, FuncResult, Interface, InterfaceContext, InterfaceStats, Loc, Param,
-    ParamShape, Proto, ResultDemand, ResultKind, ResultShape, ResultUse, Summary, ValueClass, VarRule,
-    likely_read_bits,
+    ParamShape, Proto, ResultDemand, ResultKind, ResultShape, ResultUse, StackArgLoad, Summary, ValueClass,
+    VarRule, is_custom_gpr, likely_read_bits,
 };
-use crate::stack::{Area, Base, FrameInfo, MemoryReason, SlotKind};
+use crate::stack::{
+    AlignedBase, Area, Base, Classifier, FrameInfo, MemoryReason, SlotKind, Val, confirm_first_stack_store,
+};
 
 #[derive(Default)]
 pub(crate) struct PresentScratch {
@@ -47,6 +51,8 @@ pub(crate) struct PresentScratch {
     /// Argument registers whose entry value the function hands on, untouched, in a call whose
     /// stack arguments prove the register positions (Win64): `likely` parameters.
     positioned: RegSet,
+    stack_addresses: Classifier,
+    aligned_bases: Vec<AlignedBase>,
 }
 
 /// Bits of a register parameter used through `trunc`/`extract` only.
@@ -178,28 +184,42 @@ pub(crate) fn present(
     }
     marks.propagate(func, cfg, LIKELY);
     record_entry_bits(func, abi, marks, &mut s.entry_bits, false);
-    let own =
-        decide_result(func, cfg, abi, ctx, exits, out, marks, &mut s.returned, &mut s.walk, &mut s.dead);
-    for exit in cfg.rpo().iter().filter_map(|&b| func.terminator(b)) {
-        if func.op(exit) != Op::Return {
-            continue;
-        }
-        let regs = func.site_reads(func.inst(exit).site());
-        // A narrow result (a `double` in `xmm0`) is all the callers read of its register.
-        let bits = u32::from(out.result.shape.bits);
-        for (i, &reg) in regs.iter().enumerate() {
-            if own.regs.contains(reg) {
-                let full = func.ty(func.args(exit)[i]).bits();
-                if bits != 0 && bits < full {
-                    marks.push_low(func.args(exit)[i], RESULT, bits);
+    let returns_written_stack_pointer = ctx.own.is_none()
+        && abi.int_results.first().is_some_and(|&eax| written_stack_pointer(func, cfg, abi, frame, eax));
+    let own = decide_result(
+        func,
+        cfg,
+        abi,
+        ctx,
+        exits,
+        returns_written_stack_pointer,
+        out,
+        marks,
+        &mut s.returned,
+        &mut s.walk,
+        &mut s.dead,
+    );
+    result_roots(func, cfg, out.result.shape.bits, own.regs, marks, RESULT);
+    marks.propagate(func, cfg, RESULT);
+    record_entry_bits(func, abi, marks, &mut s.entry_bits, false);
+    if ia32_high(abi).is_some()
+        && !out.calls.is_empty()
+        && let (ResultKind::Value, Some(reg)) = (out.result.shape.kind, out.result.shape.reg)
+    {
+        for exit in cfg.rpo().iter().filter_map(|&b| func.terminator(b)) {
+            if func.op(exit) == Op::Return
+                && let Some(value) = snapshot_value(func, exit, reg)
+            {
+                let bits = u32::from(out.result.shape.bits);
+                if bits != 0 && bits < func.ty(value).bits() {
+                    marks.push_low(value, PRIMARY_RESULT, bits);
                 } else {
-                    marks.push(func.args(exit)[i], RESULT);
+                    marks.push(value, PRIMARY_RESULT);
                 }
             }
         }
+        marks.propagate(func, cfg, PRIMARY_RESULT);
     }
-    marks.propagate(func, cfg, RESULT);
-    record_entry_bits(func, abi, marks, &mut s.entry_bits, false);
 
     direct_uses(func, marks, out, &s.semantic_slots, &mut s.direct);
     // What reaches a weak candidate at a return (no marking: a `void` text has no result that
@@ -208,17 +228,39 @@ pub(crate) fn present(
     if let Some(reg) = own.candidate {
         returned_values(func, cfg, &[reg], &mut s.returned, &mut s.walk);
     }
-    call_results(func, abi, ctx, out, marks, &s.direct, own.candidate.map(|reg| (reg, &s.returned[..])));
+    let mut high_returned = std::mem::take(&mut s.dead.returned);
+    if let Some(high) = ia32_high(abi).filter(|_| out.result.shape.pair_candidate) {
+        returned_values(func, cfg, &[high], &mut high_returned, &mut s.walk);
+    } else {
+        high_returned.clear();
+    }
+    call_results(
+        func,
+        abi,
+        ctx,
+        out,
+        marks,
+        &s.direct,
+        own.candidate.map(|reg| (reg, &s.returned[..])),
+        &high_returned,
+    );
+    s.dead.returned = high_returned;
     s.handed_stack = handed_stack(abi, out);
-    params(func, cfg, abi, ctx, frame, out, marks, forwarded_params, RegSet::EMPTY, summary.reads, s);
+    let first_stack_witness =
+        params(func, cfg, abi, ctx, frame, out, marks, forwarded_params, RegSet::EMPTY, summary.reads, s);
+    custom_params(func, cfg, abi, ctx, out, summary.reads, own.regs, marks, s);
     unread_values_from_parameters(func, abi, out);
     tail_calls_pass_parameters(func, abi, out);
-    self_calls(func, abi, frame, &s.call_index, out);
-    summary.params = shape_of(abi, out);
-    summary.params.stack_unread = stack_unread(abi, frame, summary.params.stack_slots) & !s.handed_stack;
+    self_calls(func, abi, frame, &s.call_index, first_stack_witness, out);
+    summary.params = shape_of(func, abi, out);
+    summary.params.first_stack_witness = first_stack_witness;
+    if !first_stack_witness {
+        summary.params.stack_unread = stack_unread(abi, frame, summary.params.stack_slots) & !s.handed_stack;
+    }
     // The callers see a weak candidate as the value it may be: one that reads the register
     // prints the call's result, and return demand then prints the value here.
     summary.result = out.result.candidate.unwrap_or(out.result.shape);
+    summary.result.pair_candidate = out.result.shape.pair_candidate;
     for call in &out.calls {
         match call.callee {
             CalleeKind::Summary => stats.calls_summary += 1,
@@ -227,6 +269,25 @@ pub(crate) fn present(
         }
         if call.evidence == Evidence::Proven && call.callee != CalleeKind::Unknown {
             stats.calls_proven += 1;
+        }
+    }
+}
+
+fn result_roots(func: &Function, cfg: &Cfg, bits: u16, regs: RegSet, marks: &mut Relevance, mark: u8) {
+    for exit in cfg.rpo().iter().filter_map(|&b| func.terminator(b)) {
+        if func.op(exit) != Op::Return {
+            continue;
+        }
+        let live = func.site_reads(func.inst(exit).site());
+        // A narrow result (a `double` in `xmm0`) is all the callers read of its register.
+        for (&reg, &value) in live.iter().zip(func.args(exit)) {
+            if regs.contains(reg) {
+                if bits != 0 {
+                    marks.push_low(value, mark, u32::from(bits));
+                } else {
+                    marks.push(value, mark);
+                }
+            }
         }
     }
 }
@@ -289,7 +350,7 @@ fn tail_calls_pass_parameters(func: &Function, abi: &AbiDesc, out: &mut Interfac
                     store: None,
                     store_removable: false,
                     unread: false,
-                    slot: None,
+                    stack_load: None,
                     name: None,
                     bits: 0,
                     likely_bits: 0,
@@ -319,6 +380,7 @@ fn self_calls(
     abi: &AbiDesc,
     frame: &FrameInfo,
     call_index: &[(Inst, u32)],
+    first_stack_witness: bool,
     out: &mut Interface,
 ) {
     let rab = i64::from(abi.return_address_bytes);
@@ -331,6 +393,26 @@ fn self_calls(
         let call_frame = call_frame_of(frame, call_index, call.call);
         for p in 0..out.params.len() {
             let param = out.params[p];
+            if first_stack_witness && matches!(param.loc, Loc::Stack(_)) {
+                if !call.tail {
+                    push_witnessed_stack_arg(func, abi, frame, call_frame, out);
+                }
+                continue;
+            }
+            if abi.stack_slot_bytes < 8
+                && let Loc::Stack(off) = param.loc
+            {
+                push_stack_arg(
+                    abi,
+                    frame,
+                    call_frame,
+                    false,
+                    off,
+                    Some((param.name.unwrap_or(""), param.bits)),
+                    out,
+                );
+                continue;
+            }
             let arg = match param.loc {
                 Loc::Reg(reg) => Arg {
                     loc: param.loc,
@@ -338,7 +420,7 @@ fn self_calls(
                     store: None,
                     store_removable: false,
                     unread: false,
-                    slot: None,
+                    stack_load: None,
                     name: param.name,
                     bits: 0,
                     // The parameter's presented width, as for a callee with a summary.
@@ -358,9 +440,9 @@ fn self_calls(
                         loc: param.loc,
                         value: found.map(|a| a.value),
                         store: found.map(|a| a.store),
-                        store_removable: found.is_some_and(|a| store_removable(frame, a.offset)),
+                        store_removable: found.is_some_and(|a| store_removable(abi, frame, a.offset)),
                         unread: false,
-                        slot: None,
+                        stack_load: None,
                         name: param.name,
                         bits: 0,
                         likely_bits: 0,
@@ -374,9 +456,11 @@ fn self_calls(
         call.shown = call.args;
         call.presented = false;
         call.evidence = out.params_evidence;
+        call.open |= first_stack_witness;
         call.variadic_from = out.variadic.then_some(out.params.len() as u32);
-        call.results = match (out.result.shape.kind, out.result.shape.reg) {
-            (ResultKind::Value, Some(reg)) if call.results.contains(&Some(reg)) => [Some(reg), None],
+        call.results = match (out.result.shape.kind, out.result.shape.reg, out.result.shape.high) {
+            (ResultKind::Value, Some(reg), Some(high)) => [Some(reg), Some(high)],
+            (ResultKind::Value, Some(reg), None) if call.results.contains(&Some(reg)) => [Some(reg), None],
             _ => [None, None],
         };
     }
@@ -696,8 +780,9 @@ fn call_args(
         call_frame_of(frame, &s.call_index, inst)
     };
     let rab = i64::from(abi.return_address_bytes);
-    let stack_arg = |off: i64, name: Option<&'static str>, out: &mut Interface| {
-        push_stack_arg(abi, frame, call_frame, tail, off, name, out);
+    let stride = i64::from(abi.stack_slot_bytes);
+    let stack_arg = |off, param, out: &mut Interface| {
+        push_stack_arg(abi, frame, call_frame, tail, off, param, out);
     };
     let reg_arg = |reg: RegId, name: Option<&'static str>, out: &mut Interface| {
         let value = snapshot_value(func, inst, reg);
@@ -713,7 +798,7 @@ fn call_args(
             store: None,
             store_removable: false,
             unread: false,
-            slot: None,
+            stack_load: None,
             name,
             bits,
             likely_bits,
@@ -825,10 +910,41 @@ fn call_args(
                 }
                 extra_passed = set;
             }
-            for k in 0..u32::from(shape.stack_slots) {
-                let off = rab + i64::from(abi.shadow_space) + 8 * i64::from(k);
-                stack_arg(off, None, out);
-                mark_unread(&shape, k, out);
+            let stack_slots = u32::from(shape.stack_slots);
+            if shape.first_stack_witness {
+                evidence = Evidence::Likely;
+                open = true;
+                if !tail && target.is_some() {
+                    push_witnessed_stack_arg(func, abi, frame, call_frame, out);
+                }
+            } else {
+                for k in 0..stack_slots {
+                    let off = rab + i64::from(abi.shadow_space) + stride * i64::from(k);
+                    stack_arg(off, None, out);
+                    mark_stack_read(abi, sum, call_frame, k, ev == Evidence::Proven, out);
+                }
+            }
+            // IA-32: a prepared word wholly inside the proven callee purge can belong to
+            // this call even beyond the callee's read extent. Keep that physical operand
+            // at the call without extending the callee's semantic parameter list.
+            if !tail
+                && func.isa().ptr_bits == 32
+                && abi.shadow_space == 0
+                && ev == Evidence::Proven
+                && !shape.variadic
+                && !shape.first_stack_witness
+                && let Some(purge) = sum.stack_cleanup
+                && stack_slots * abi.stack_slot_bytes >= sum.stack_bytes
+            {
+                for k in stack_slots..u32::from(purge) / abi.stack_slot_bytes {
+                    stack_arg(rab + stride * i64::from(k), None, out);
+                    if let Some(arg) = out.args.last_mut().filter(|a| a.store.is_some()) {
+                        arg.unread = true;
+                    } else {
+                        out.args.pop();
+                        break;
+                    }
+                }
             }
             // Win64: after a list that reaches the stack, the stack arguments the call prepares
             // beyond it, in order and without a gap, each a store nothing else can read
@@ -846,15 +962,15 @@ fn call_args(
                 let start = sp + i64::from(abi.shadow_space);
                 let mut k = i64::from(shape.stack_slots);
                 let args = frame.call_args(cf);
-                while let Some(a) = args.iter().find(|a| a.offset == start + 8 * k && a.only_argument) {
+                while let Some(a) = args.iter().find(|a| a.offset == start + stride * k && a.only_argument) {
                     evidence = Evidence::Likely;
                     out.args.push(Arg {
                         loc: Loc::Stack(a.offset - sp + rab),
                         value: Some(a.value),
                         store: Some(a.store),
-                        store_removable: store_removable(frame, a.offset),
+                        store_removable: store_removable(abi, frame, a.offset),
                         unread: false,
-                        slot: None,
+                        stack_load: None,
                         name: None,
                         bits: 0,
                         likely_bits: 0,
@@ -862,17 +978,24 @@ fn call_args(
                     k += 1;
                 }
             }
-            // Registers the callee reads that are not parameters (`al` of a variadic callee, a
-            // static chain): their values matter.
-            let mut params = RegSet::EMPTY;
-            for k in 0..16 {
-                if shape.present & (1 << k) != 0
-                    && let Some(reg) = ParamShape::slot_reg(abi, k)
-                {
-                    params.insert(reg);
+            // Non-parameter reads (a static chain, or an input to a stack-dependent output)
+            // still matter to the summary, but are not evidence of custom arguments.
+            let implicit_reads = sum.reads.difference(shape.registers(abi)).difference(arg_regs(abi));
+            semantic = semantic.union(implicit_reads);
+            if !tail && sum.stack_dependent_writes != 0 {
+                let mut inputs = RegSet::EMPTY;
+                for reg in sum.stack_dependent_writes(abi) {
+                    if implicit_reads.contains(reg)
+                        && site.writes.contains(reg)
+                        && snapshot_value(func, inst, reg).is_some()
+                    {
+                        inputs.insert(reg);
+                    }
+                }
+                if !inputs.is_empty() {
+                    out.call_register_inputs.push((inst, inputs));
                 }
             }
-            semantic = semantic.union(sum.reads.difference(params).difference(arg_regs(abi)));
             if shape.likely != 0 {
                 evidence = Evidence::Likely;
             }
@@ -895,6 +1018,10 @@ fn call_args(
                     forwarded_params,
                 );
             }
+            for reg in shape.custom_registers() {
+                reg_arg(reg, None, out);
+                semantic.insert(reg);
+            }
         }
         Callee::Proto(proto, ev) => {
             kind = CalleeKind::Proto;
@@ -905,15 +1032,14 @@ fn call_args(
                         reg_arg(reg, Some(p.name), out);
                         semantic.insert(reg);
                     }
-                    Loc::Stack(off) => stack_arg(off, Some(p.name), out),
+                    Loc::Stack(off) => stack_arg(off, Some((p.name, p.bits)), out),
                 }
             }
             if proto.variadic {
                 variadic_from = Some(out.args.len() as u32 - first);
                 // `al` (System V) and any other non-argument read.
                 semantic = semantic.union(proto.reads.difference(arg_regs(abi)));
-                let counted = variadic_count(func, abi, ctx, inst, &proto, s);
-                match counted {
+                match variadic_count(func, abi, ctx, inst, &proto, s) {
                     Some(count) => {
                         place_variadic(abi, &proto, &s.classes[..count], |loc| match loc {
                             Loc::Reg(reg) => {
@@ -922,6 +1048,18 @@ fn call_args(
                             }
                             Loc::Stack(off) => stack_arg(off, None, out),
                         });
+                    }
+                    None if stride == 4 && func.isa().ptr_bits == 32 => {
+                        let fixed = &out.args[first as usize..];
+                        if let Some(tail_start) = ia32_printf_tail(func, abi, ctx, proto, ev, fixed, s) {
+                            for k in 0..s.classes.len() {
+                                stack_arg(tail_start + stride * k as i64, None, out);
+                            }
+                        } else {
+                            // The fixed operands are still known. Neither adjacent stores nor
+                            // the default fastcall argument registers tell us the variadic tail.
+                            open = true;
+                        }
                     }
                     None => {
                         evidence = Evidence::Likely;
@@ -941,6 +1079,19 @@ fn call_args(
                             forwarded_params,
                         );
                     }
+                }
+            } else if proto.lifted && ev == Evidence::Proven {
+                // A proven private convention can have effect inputs that are not parameters
+                // (e.g. the allocating probe stores its incoming ECX to a scratch word).
+                let inputs: RegSet = proto
+                    .reads
+                    .difference(semantic)
+                    .iter()
+                    .filter(|&reg| snapshot_value(func, inst, reg).is_some())
+                    .collect();
+                if !inputs.is_empty() {
+                    semantic = semantic.union(inputs);
+                    out.call_register_inputs.push((inst, inputs));
                 }
             }
         }
@@ -1011,6 +1162,7 @@ fn call_args(
             kind = CalleeKind::Unknown;
             evidence = Evidence::Likely;
             guessed = true;
+            open = stride < 8;
             if target.is_some() && !tail {
                 for (k, &reg) in abi.int_args.iter().enumerate().take(16) {
                     if snapshot_value(func, inst, reg).is_some_and(|v| {
@@ -1059,7 +1211,7 @@ fn call_args(
         semantic: RegSet::EMPTY,
         likely_use: RegSet::EMPTY,
         forwards_result: false,
-        result_use: [ResultUse::None; 2],
+        result_use: [ResultUse::None; 3],
         extra_passed,
         extra_constant,
         extra_prepared,
@@ -1102,7 +1254,7 @@ fn presented_args(
             store: None,
             store_removable: false,
             unread: false,
-            slot: None,
+            stack_load: None,
             name: None,
             bits: 0,
             likely_bits: prepared_width(abi, reg, value.and_then(|v| prepared_low_bits(func, v))),
@@ -1130,22 +1282,49 @@ fn presented_args(
         }
     }
     let call_frame = call_frame_of(frame, &s.call_index, inst);
-    for k in 0..u32::from(shape.stack_slots) {
-        let off = i64::from(abi.return_address_bytes) + i64::from(abi.shadow_space) + 8 * i64::from(k);
-        push_stack_arg(abi, frame, call_frame, false, off, None, out);
-        mark_unread(&shape, k, out);
+    if shape.first_stack_witness {
+        push_witnessed_stack_arg(func, abi, frame, call_frame, out);
+    } else {
+        for k in 0..u32::from(shape.stack_slots) {
+            let off = i64::from(abi.return_address_bytes)
+                + i64::from(abi.shadow_space)
+                + i64::from(abi.stack_slot_bytes) * i64::from(k);
+            push_stack_arg(abi, frame, call_frame, false, off, None, out);
+            mark_stack_read(abi, sum, call_frame, k, true, out);
+        }
+    }
+    for reg in shape.custom_registers() {
+        let value = snapshot_value(func, inst, reg).filter(|&v| !is_clobber_of(func, v, reg));
+        push(reg, value, out);
     }
 }
 
-/// Marks the stack argument just pushed for slot `k` of `shape` as a slot the callee does not
-/// read: without a store of the call there, it passes nothing (`__noarg`), as a register
-/// position the callee does not read.
-fn mark_unread(shape: &ParamShape, k: u32, out: &mut Interface) {
-    if k < 32
-        && shape.stack_unread & (1 << k) != 0
-        && let Some(arg) = out.args.last_mut()
+/// Classifies a formal stack operand from the callee's summary, independently of its cleanup.
+fn mark_stack_read(
+    abi: &AbiDesc,
+    sum: &Summary,
+    call_frame: Option<&crate::stack::CallFrame>,
+    k: u32,
+    proven: bool,
+    out: &mut Interface,
+) {
+    let Some(arg) = out.args.last_mut() else { return };
+    if k >= 32 {
+        return;
+    }
+    let stride = abi.stack_slot_bytes;
+    let bit = 1 << k;
+    arg.unread = sum.params.stack_unread & bit != 0;
+    // No reaching value is proven; read the actual prepared word instead. The read extent
+    // is not a license to load an unread gap, a partial last word or an extra operand.
+    if proven
+        && !arg.unread
+        && arg.value.is_none()
+        && (k + 1) * stride <= sum.stack_bytes
+        && call_frame.is_some_and(|c| c.relative_words & bit != 0)
     {
-        arg.unread = true;
+        let offset = i64::from(abi.shadow_space) + i64::from(k * stride);
+        arg.stack_load = Some(StackArgLoad::CallSpWord { offset });
     }
 }
 
@@ -1153,6 +1332,25 @@ fn mark_unread(shape: &ParamShape, k: u32, out: &mut Interface) {
 fn is_clobber_of(func: &Function, v: Inst, reg: RegId) -> bool {
     let data = func.inst(v);
     data.op == Op::Undef && data.undef_reason() == UndefReason::Clobber && data.reg() == reg
+}
+
+/// A witnessed input can show a definitely prepared physical word, but cannot remove its store
+/// or assume the function's entry value flows through a tail call.
+fn push_witnessed_stack_arg(
+    func: &Function,
+    abi: &AbiDesc,
+    frame: &FrameInfo,
+    call_frame: Option<&crate::stack::CallFrame>,
+    out: &mut Interface,
+) {
+    let Some(cf) = call_frame else { return };
+    push_stack_arg(abi, frame, Some(cf), false, i64::from(abi.return_address_bytes), None, out);
+    let arg = out.args.last_mut().expect("just pushed");
+    if arg.store.is_some_and(|store| confirm_first_stack_store(func, abi, cf.inst, store)) {
+        arg.store_removable = false;
+    } else {
+        out.args.pop();
+    }
 }
 
 /// Pushes the argument at callee-relative stack offset `off` of a call (`call_frame`: its stack
@@ -1163,46 +1361,69 @@ fn push_stack_arg(
     call_frame: Option<&crate::stack::CallFrame>,
     tail: bool,
     off: i64,
-    name: Option<&'static str>,
+    proto: Option<(&'static str, u16)>,
     out: &mut Interface,
 ) {
     let rab = i64::from(abi.return_address_bytes);
+    let stride = abi.stack_slot_bytes;
+    let bytes = proto.map_or(stride, |(_, bits)| u32::from(bits).div_ceil(8).max(1));
+    let width = stride.max(bytes);
+    let fits = |size| {
+        if stride < 8 {
+            (bytes..=width).contains(&size)
+        } else {
+            size <= stride && width == stride || size == width
+        }
+    };
     let position = call_frame.and_then(|c| if c.relative { Some(0) } else { c.sp }).map(|sp| sp + off - rab);
-    let found = call_frame.and_then(|c| frame.call_args(c).iter().find(|a| Some(a.offset) == position));
+    let found = call_frame
+        .and_then(|c| frame.call_args(c).iter().find(|a| Some(a.offset) == position && fits(a.size)));
     // A tail call's argument slot the function did not write still holds its own incoming
     // argument, which the callee gets unchanged.
     let passed_on = || {
         let position = position.filter(|_| tail && found.is_none())?;
-        frame.inputs.iter().find(|i| i.offset == position && i.size == 8).and_then(|i| i.load)
+        frame.inputs.iter().find(|i| i.offset == position && i.size == width).and_then(|i| i.load)
     };
     // No single store reaches the call (different stores on different paths, one before
     // another call), or a tail call hands on its own incoming argument: the slot's content at
     // the call is the argument (P8(a)). A position no store writes stays unknown.
     let value = found.map(|a| a.value).or_else(passed_on);
-    let slot = match (value, call_frame, position) {
+    let stack_load = match (value, call_frame, position) {
         (None, Some(c), Some(position)) if !c.relative => {
-            let k = (off - rab - i64::from(abi.shadow_space)) / 8;
-            let written = (0..32).contains(&k) && c.written & (1 << k) != 0;
-            let size = frame
-                .slots
-                .iter()
-                .find(|s| s.base == Base::Entry && s.offset == position)
-                .map_or(8, |s| s.size.min(8));
-            (tail || written).then_some((position, size))
+            let k = (off - rab - i64::from(abi.shadow_space)) / i64::from(stride);
+            let words = i64::from(width.div_ceil(stride));
+            let written = (k..k + words).all(|k| (0..32).contains(&k) && c.written & (1 << k) != 0);
+            let size = if stride < 8 {
+                bytes
+            } else if width > stride {
+                width
+            } else {
+                frame
+                    .slots
+                    .iter()
+                    .find(|s| {
+                        s.base == Base::Entry
+                            && s.offset <= position
+                            && position < s.offset + i64::from(s.size)
+                    })
+                    .map_or(stride, |s| ((s.offset + i64::from(s.size) - position) as u32).min(stride))
+            };
+            (width <= 8 && (tail || written)).then_some(StackArgLoad::Frame { offset: position, size })
         }
         _ => None,
     };
     out.args.push(Arg {
         loc: Loc::Stack(off),
         value,
-        slot,
+        stack_load,
         store: found.map(|a| a.store),
         // After a tail call nothing of this function reads the slot again.
         store_removable: found.is_some_and(|a| {
-            tail || call_frame.is_some_and(|c| !c.relative) && store_removable(frame, a.offset)
+            tail && stride >= 8
+                || (!call_frame.is_some_and(|c| c.relative) && store_removable(abi, frame, a.offset))
         }),
         unread: false,
-        name,
+        name: proto.map(|(name, _)| name).filter(|name| !name.is_empty()),
         bits: 0,
         likely_bits: 0,
     });
@@ -1239,6 +1460,38 @@ fn proto_fixed_counts(abi: &AbiDesc, proto: &Proto) -> (usize, usize) {
     (ints, vecs)
 }
 
+/// First variadic stack offset of an IA-32 cdecl printf call, with the required word
+/// classes in `s.classes`. A forwarded value or a load is not proof of the format.
+fn ia32_printf_tail(
+    func: &Function,
+    abi: &AbiDesc,
+    ctx: &InterfaceContext,
+    proto: Proto<'_>,
+    evidence: Evidence,
+    fixed: &[Arg],
+    s: &mut PresentScratch,
+) -> Option<i64> {
+    let VarRule::Printf(index) = proto.rule? else { return None };
+    if evidence != Evidence::Proven || !proto.lifted || abi.shadow_space != 0 {
+        return None;
+    }
+    let first = i64::from(abi.return_address_bytes);
+    let stride = i64::from(abi.stack_slot_bytes);
+    if !proto
+        .params
+        .iter()
+        .enumerate()
+        .all(|(k, p)| p.bits == 32 && p.loc == Loc::Stack(first + stride * k as i64))
+    {
+        return None;
+    }
+    let format = fixed.get(usize::from(index))?;
+    format.store?;
+    let constant = func.const_u64(format.value?)?;
+    let bytes = ctx.strings?.printf_format_at(constant)?;
+    printf_word_args(bytes, &mut s.classes).then_some(first + stride * fixed.len() as i64)
+}
+
 /// The number of variadic arguments the call's format (or flag) argument describes, with their
 /// classes in `s.classes`; `None` when it cannot be read.
 fn variadic_count(
@@ -1249,6 +1502,10 @@ fn variadic_count(
     proto: &Proto,
     s: &mut PresentScratch,
 ) -> Option<usize> {
+    // The register-format and variadic width rules here describe the x86-64 ABIs.
+    if abi.stack_slot_bytes < 8 {
+        return None;
+    }
     let (index, kind) = match proto.rule? {
         VarRule::Printf(i) => (i, 0u64),
         VarRule::Scanf(i) => (i, 1),
@@ -1258,7 +1515,6 @@ fn variadic_count(
     let Loc::Reg(reg) = param.loc else { return None };
     let value = snapshot_value(func, inst, reg)?;
     let constant = func.const_u64(value)?;
-    let _ = abi;
     if kind & 3 == 2 {
         s.classes.clear();
         if constant & (kind >> 2) != 0 {
@@ -1280,11 +1536,15 @@ pub(crate) fn place_variadic(
 ) {
     let (mut ints, mut vecs) = proto_fixed_counts(abi, proto);
     let first_stack = i64::from(abi.return_address_bytes) + i64::from(abi.shadow_space);
+    let stride = i64::from(abi.stack_slot_bytes);
     let mut stack = proto
         .params
         .iter()
         .filter_map(|p| match p.loc {
-            Loc::Stack(off) => Some((off - first_stack) / 8 + 1),
+            Loc::Stack(off) => Some(
+                (off - first_stack) / stride
+                    + i64::from(u32::from(p.bits).div_ceil(8).div_ceil(abi.stack_slot_bytes).max(1)),
+            ),
             Loc::Reg(_) => None,
         })
         .max()
@@ -1307,7 +1567,7 @@ pub(crate) fn place_variadic(
         match reg {
             Some(reg) => place(Loc::Reg(reg)),
             None => {
-                place(Loc::Stack(first_stack + 8 * stack));
+                place(Loc::Stack(first_stack + stride * stack));
                 stack += 1;
             }
         }
@@ -1396,7 +1656,7 @@ fn prefix(
             store: None,
             store_removable: false,
             unread: false,
-            slot: None,
+            stack_load: None,
             name: None,
             bits: 0,
             likely_bits,
@@ -1496,23 +1756,31 @@ fn prefix(
                 push(reg, out, &mut s.walk);
             }
         }
-        last_int == Some(abi.int_args.len() - 1)
+        last_int.is_some_and(|last| last + 1 == abi.int_args.len())
     };
-    if full && let Some(call) = call_frame_of(frame, &s.call_index, inst) {
+    let stack_without_prefix = abi.stack_slot_bytes < 8;
+    if (full || stack_without_prefix)
+        && !(stack_without_prefix && variadic)
+        && let Some(call) = call_frame_of(frame, &s.call_index, inst)
+    {
         let rab = i64::from(abi.return_address_bytes);
         let sp = if call.relative { Some(0) } else { call.sp };
         let start = sp.map_or(0, |sp| sp + i64::from(abi.shadow_space));
-        let run =
-            frame.call_args(call).iter().enumerate().take_while(|(i, a)| a.offset == start + 8 * *i as i64);
-        for (_, arg) in run {
+        let mut next = start;
+        for arg in frame.call_args(call) {
+            if arg.offset != next {
+                break;
+            }
+            let stride = abi.stack_slot_bytes;
+            next += i64::from(arg.size.div_ceil(stride) * stride);
             let off = sp.map_or(0, |sp| arg.offset - sp + rab);
             out.args.push(Arg {
                 loc: Loc::Stack(off),
                 value: Some(arg.value),
                 store: Some(arg.store),
-                store_removable: !call.relative && store_removable(frame, arg.offset),
+                store_removable: !call.relative && store_removable(abi, frame, arg.offset),
                 unread: false,
-                slot: None,
+                stack_load: None,
                 name: None,
                 bits: 0,
                 likely_bits: 0,
@@ -1602,7 +1870,12 @@ fn argument_only(frame: &FrameInfo, offset: i64) -> bool {
         .is_some_and(|slot| {
             slot.loads == 0
                 && slot.area == Area::Local
-                && !matches!(slot.kind, SlotKind::Memory(MemoryReason::Escaped | MemoryReason::Aligned))
+                && !matches!(
+                    slot.kind,
+                    SlotKind::Memory(
+                        MemoryReason::Escaped | MemoryReason::Aligned | MemoryReason::CheckedWrite
+                    )
+                )
         })
 }
 
@@ -1610,14 +1883,19 @@ fn argument_only(frame: &FrameInfo, offset: i64) -> bool {
 /// text, the call printing its value (INTERFACE.md, "Prepared stores"): the slot has no load
 /// anywhere in the function (by P8(a) the callee owns its argument area, and the caller does not
 /// read it again before writing it).
-fn store_removable(frame: &FrameInfo, offset: i64) -> bool {
+fn store_removable(abi: &AbiDesc, frame: &FrameInfo, offset: i64) -> bool {
+    // An IA-32 call with unknown cleanup may leave ESP pointing anywhere in its caller's
+    // argument area. A later load through that ESP is not counted in the slot's load total.
+    if abi.stack_slot_bytes < 8 && frame.unclassified_accesses != 0 {
+        return false;
+    }
     frame
         .slots
         .iter()
         .find(|slot| {
             slot.base == Base::Entry && slot.offset <= offset && offset < slot.offset + i64::from(slot.size)
         })
-        .is_some_and(|slot| slot.loads == 0)
+        .is_some_and(|slot| slot.loads == 0 && slot.kind != SlotKind::Memory(MemoryReason::CheckedWrite))
 }
 
 /// Whether printing the function `void` would leave computation out of the text (INTERFACE.md
@@ -1819,6 +2097,82 @@ pub(crate) struct DeadSlice {
     seen: Vec<Inst>,
 }
 
+/// One incoming stack load, unchanged in EAX at every return, with a direct store through
+/// it on each returning path. This can describe either sret or an ordinary buffer argument.
+fn written_stack_pointer(func: &Function, cfg: &Cfg, abi: &AbiDesc, frame: &FrameInfo, eax: RegId) -> bool {
+    if func.isa().name != "x86" || func.isa().ptr_bits != 32 || abi.stack_slot_bytes != 4 {
+        return false;
+    }
+    let first = i64::from(abi.return_address_bytes) + i64::from(abi.shadow_space);
+    let Some(slot) = frame
+        .inputs
+        .iter()
+        .find(|i| i.area == Area::Incoming && i.offset == first && i.size == 4 && !i.address_only)
+    else {
+        return false;
+    };
+    let Some(pointer) = slot.load.or_else(|| {
+        // A path-local witness from a merge is not a proof of entry provenance on every path.
+        frame.first_stack_read_witness.filter(|&v| func.inst_block(v) == Some(func.entry()))
+    }) else {
+        return false;
+    };
+    if func.op(pointer) != Op::Load || func.ty(pointer).bits() != 32 {
+        return false;
+    }
+    let mut has_return = false;
+    for &block in cfg.rpo() {
+        let Some(term) = func.terminator(block) else { return false };
+        match func.op(term) {
+            Op::Return if snapshot_value(func, term, eax) == Some(pointer) => has_return = true,
+            Op::Return | Op::TailCall | Op::IndirectJump => return false,
+            _ => {}
+        }
+    }
+    if !has_return {
+        return false;
+    }
+    let writes_through = |block| {
+        func.block_insts(block).any(|store| {
+            if func.op(store) != Op::Store {
+                return false;
+            }
+            let addr = func.args(store)[0];
+            if addr == pointer {
+                return true;
+            }
+            // Fixed displacements only; do not infer a storage size or count opaque effects.
+            match (func.op(addr), func.args(addr)) {
+                (Op::Add | Op::Sub, &[base, delta]) if base == pointer => func.const_u64(delta).is_some(),
+                (Op::Add, &[delta, base]) if base == pointer => func.const_u64(delta).is_some(),
+                _ => false,
+            }
+        })
+    };
+    if writes_through(func.entry()) {
+        return true;
+    }
+    // Cut paths once they have stored through the pointer. No return should remain reachable.
+    let mut pending = vec![func.entry()];
+    let mut seen = fd_core::BitSet::with_len(func.num_blocks());
+    seen.insert(func.entry());
+    while let Some(block) = pending.pop() {
+        let Some(term) = func.terminator(block) else { return false };
+        if block != func.entry() && writes_through(block) {
+            continue;
+        }
+        if func.op(term) == Op::Return {
+            return false;
+        }
+        for next in func.block_succs(block).map(|edge| func.edge_target(edge)) {
+            if seen.insert(next) {
+                pending.push(next);
+            }
+        }
+    }
+    true
+}
+
 /// The function's own result: from its prototype, else from what every returning exit holds.
 #[allow(clippy::too_many_arguments)]
 fn decide_result(
@@ -1827,6 +2181,7 @@ fn decide_result(
     abi: &AbiDesc,
     ctx: &InterfaceContext,
     exits: &Exits,
+    returns_written_stack_pointer: bool,
     out: &mut Interface,
     marks: &Relevance,
     returned: &mut Vec<u8>,
@@ -1870,7 +2225,9 @@ fn decide_result(
         let value = |reg: Option<RegId>| reg.is_some_and(|r| exits.value_everywhere.contains(r));
         let leftover = value(int) && int.is_some_and(|reg| leftover_on_some_path(func, cfg, ctx, reg, walk));
         let void = |reg: Option<RegId>| reg.is_none_or(|r| exits.void_somewhere.contains(r));
-        let reg = if leftover {
+        let reg = if returns_written_stack_pointer {
+            int
+        } else if leftover {
             // The vector register then is the result only when every exit computes it as a
             // float.
             let float = vec.is_some_and(|reg| float_result_at_every_exit(func, cfg, ctx, reg, walk));
@@ -1906,8 +2263,9 @@ fn decide_result(
                 shape.reg = Some(reg);
                 shape.evidence = Evidence::Likely;
                 shape.forwarded = exits.forwarded.contains(reg);
-                shape.bits = result_bits(func, cfg, ctx, reg, walk);
-                if Some(reg) == int {
+                shape.bits =
+                    if returns_written_stack_pointer { 32 } else { result_bits(func, cfg, ctx, reg, walk) };
+                if Some(reg) == int && !returns_written_stack_pointer {
                     let set = set_for_the_caller(func, cfg, abi, reg, marks, walk);
                     shape.weak = set == SetForCaller::No;
                     beside_call = set == SetForCaller::BesideCall;
@@ -1947,7 +2305,8 @@ fn decide_result(
         // written, the callers read `xmm0`). A use only as a `likely` argument, or of a
         // register that holds no computation of its own, is no evidence (a leftover passed on).
         let other_value = other_reg.is_some_and(|r| exits.value_everywhere.contains(r));
-        let other_read = mine == ResultDemand::Unused
+        let other_read = !returns_written_stack_pointer
+            && mine == ResultDemand::Unused
             && other == ResultDemand::UsedProven
             && other_value
             && computed_for(func, cfg, other_reg, marks, walk, dead);
@@ -1992,7 +2351,9 @@ fn decide_result(
             }
             // Where compilers drop the result nobody reads (`weak_unread_void` off): every caller
             // is known and none can read the register, so what is left there is no result.
-            ResultDemand::Unused if !ctx.weak_unread_void && !void_deletes(walk, dead) => {
+            ResultDemand::Unused
+                if !returns_written_stack_pointer && !ctx.weak_unread_void && !void_deletes(walk, dead) =>
+            {
                 by_demand = true;
                 shape =
                     ResultShape { kind: ResultKind::Void, evidence: Evidence::Likely, weak: false, ..shape };
@@ -2016,6 +2377,39 @@ fn decide_result(
             shape.bits = full;
         }
     }
+    if let (Some(low), Some(high), false) = (int, ia32_high(abi), from_prototype) {
+        shape.pair_candidate = exits.returning > 0
+            && exits.value_everywhere.contains(low)
+            && exits.value_everywhere.contains(high)
+            && !leftover_on_some_path(func, cfg, ctx, low, walk)
+            && !leftover_on_some_path(func, cfg, ctx, high, walk);
+        if shape.pair_candidate {
+            let demanded = ctx.result_demand.high == ResultDemand::UsedProven;
+            let linked = if pair_at_every_exit(func, cfg, ctx, low, high, &mut out.pair_dependencies) {
+                out.pair_dependencies.sort_unstable();
+                out.pair_dependencies.dedup();
+                out.pair_dependencies.is_empty()
+            } else {
+                out.pair_dependencies.clear();
+                false
+            };
+            // Keep the pre-existing conservative treatment of computation that would be lost
+            // (e.g. a scratch result of uncertain intent), but do not prove a C scalar type.
+            let computed = shape.reg == int && computed_for(func, cfg, Some(high), marks, walk, dead);
+            if demanded || linked || computed {
+                shape.kind = ResultKind::Value;
+                shape.reg = Some(low);
+                shape.high = Some(high);
+                shape.bits = 32;
+                shape.evidence = if demanded { Evidence::Proven } else { Evidence::Likely };
+                shape.weak = false;
+                shape.forwarded = exits.forwarded.contains(low) || exits.forwarded.contains(high);
+                candidate = None;
+                beside_call = false;
+                by_demand |= demanded;
+            }
+        }
+    }
     // The other first result register holds a computation done for the result too (an
     // `__int128` in `xmm0` beside its high half in `rax`): both are printed (`__regs_t`), a
     // `likely` choice of one never hides the other.
@@ -2030,13 +2424,170 @@ fn decide_result(
         }
     }
     let unused_voids = beside_call && shape.kind == ResultKind::Value && shape.evidence == Evidence::Likely;
-    out.result = FuncResult { shape, from_prototype, by_demand, also, candidate, unused_voids };
+    out.result = FuncResult {
+        shape,
+        returns_written_stack_pointer,
+        from_prototype,
+        by_demand,
+        also,
+        candidate,
+        unused_voids,
+    };
     let mut regs = RegSet::EMPTY;
     if let (ResultKind::Value, Some(reg)) = (shape.kind, shape.reg) {
         regs.insert(reg);
+        if let Some(high) = shape.high {
+            regs.insert(high);
+        }
     }
     // (`also` is printed, not marked: what it returns proves no parameter.)
     OwnResult { regs, candidate: candidate.and_then(|c| c.reg) }
+}
+
+fn ia32_high(abi: &AbiDesc) -> Option<RegId> {
+    if abi.stack_slot_bytes == 4 { abi.int_results.get(1).copied() } else { None }
+}
+
+fn call_pair(func: &Function, ctx: &InterfaceContext, call: Inst) -> Option<[RegId; 2]> {
+    let facts = ctx.callees?;
+    let va = func.inst_va(call);
+    let target = func.site(func.inst(call).site()).target;
+    let summary = match facts.callee(va, target, func.op(call) == Op::TailCall) {
+        Callee::Summary(s, _) if s.known => s,
+        Callee::Unknown => facts.presented(va, target?)?,
+        _ => return None,
+    };
+    Some([summary.result.reg?, summary.result.high?])
+}
+
+/// Direct returns of adjacent words (including spill/reloads) and forwarding another known
+/// pair are local evidence. Walk the two block parameters together on each incoming edge,
+/// not as independent lists of possible values.
+fn pair_at_every_exit(
+    func: &Function,
+    cfg: &Cfg,
+    ctx: &InterfaceContext,
+    low: RegId,
+    high: RegId,
+    dependencies: &mut Vec<fd_core::Va>,
+) -> bool {
+    let mut work = Vec::new();
+    let mut seen = Vec::new();
+    let mut linked = false;
+    let mut matches_call = |call| {
+        if call_pair(func, ctx, call) == Some([low, high]) {
+            true
+        } else if let Some(target) = func.site(func.inst(call).site()).target {
+            dependencies.push(target);
+            true
+        } else {
+            false
+        }
+    };
+    for &block in cfg.rpo() {
+        let Some(term) = func.terminator(block) else { continue };
+        match func.op(term) {
+            Op::Return => {
+                let Some(a) = snapshot_value(func, term, low) else { return false };
+                let Some(b) = snapshot_value(func, term, high) else { return false };
+                work.push((a, b));
+            }
+            Op::TailCall => {
+                let site = func.site(func.inst(term).site());
+                if site.noreturn {
+                    continue;
+                }
+                if !matches_call(term) {
+                    return false;
+                }
+                linked = true;
+            }
+            _ => {}
+        }
+    }
+    let param = |v| {
+        if func.op(v) != Op::Param {
+            return None;
+        }
+        let block = func.inst_block(v)?;
+        Some((block, func.block_params(block).position(|p| p == v)?))
+    };
+    while let Some((a, b)) = work.pop() {
+        if seen.contains(&(a, b)) {
+            continue;
+        }
+        if seen.len() >= 64 || func.ty(a).bits() != 32 || func.ty(b).bits() != 32 {
+            return false;
+        }
+        seen.push((a, b));
+        match (param(a), param(b)) {
+            (p, q) if p.is_some() || q.is_some() => {
+                let block = p.or(q).unwrap().0;
+                if q.is_some_and(|(at, _)| at != block) {
+                    return false;
+                }
+                for (&pred, &edge) in cfg.preds(block).iter().zip(cfg.pred_edges(block)) {
+                    if !cfg.is_reachable(pred) {
+                        continue;
+                    }
+                    let incoming = |v, p: Option<(Block, usize)>| match p {
+                        Some((at, i)) if at == block => func.edge_args(edge).get(i).copied(),
+                        _ => Some(v),
+                    };
+                    let Some(a) = incoming(a, p) else { return false };
+                    let Some(b) = incoming(b, q) else { return false };
+                    work.push((a, b));
+                }
+            }
+            _ => match (func.op(a), func.op(b)) {
+                (Op::Load, Op::Load) if adjacent_words(func, func.args(a)[0], func.args(b)[0]) => {
+                    linked = true;
+                }
+                (Op::CallDef, Op::CallDef)
+                    if func.inst(a).reg() == low
+                        && func.inst(b).reg() == high
+                        && func.args(a)[0] == func.args(b)[0]
+                        && matches_call(func.args(a)[0]) =>
+                {
+                    linked = true;
+                }
+                // An alternate constant pair does not give evidence on its own.
+                (Op::Const, Op::Const) => {}
+                _ => return false,
+            },
+        }
+    }
+    linked
+}
+
+fn adjacent_words(func: &Function, a: Inst, b: Inst) -> bool {
+    let address = |mut v| {
+        let mut offset = 0u32;
+        for _ in 0..4 {
+            if let Some(c) = func.const_u64(v) {
+                return (None, offset.wrapping_add(c as u32));
+            }
+            let op = func.op(v);
+            if !matches!(op, Op::Add | Op::Sub) {
+                break;
+            }
+            let [left, right] = func.args(v) else { break };
+            if let Some(c) = func.const_u64(*right) {
+                offset =
+                    if op == Op::Add { offset.wrapping_add(c as u32) } else { offset.wrapping_sub(c as u32) };
+                v = *left;
+            } else if let (Op::Add, Some(c)) = (op, func.const_u64(*left)) {
+                offset = offset.wrapping_add(c as u32);
+                v = *right;
+            } else {
+                break;
+            }
+        }
+        (Some(v), offset)
+    };
+    let (a, low) = address(a);
+    let (b, high) = address(b);
+    a == b && low.wrapping_add(4) == high
 }
 
 /// [`set_for_the_caller`]'s answer.
@@ -2506,6 +3057,7 @@ fn returned_values(func: &Function, cfg: &Cfg, regs: &[RegId], marks: &mut Vec<u
 const RETURNED: u8 = 1;
 
 /// Which result registers of each call are used.
+#[allow(clippy::too_many_arguments)]
 fn call_results(
     func: &Function,
     abi: &AbiDesc,
@@ -2515,11 +3067,14 @@ fn call_results(
     direct: &[u8],
     // The weak candidate's register and what reaches it at a return (`returned_values`).
     candidate: Option<(RegId, &[u8])>,
+    high_returned: &[u8],
 ) {
+    let high = ia32_high(abi);
     for call in &mut out.calls {
         let callee = ctx
             .callees
             .map_or(Callee::Unknown, |c| c.callee(func.inst_va(call.call), call.target, call.tail));
+        let pair = high.and_then(|_| call_pair(func, ctx, call.call));
         let mut candidates = [None, None];
         match callee {
             Callee::Summary(s, _) if s.known => {
@@ -2534,7 +3089,10 @@ fn call_results(
         }
         if call.tail {
             call.forwards_result = true;
-            call.result_use = [ResultUse::Forwarded; 2];
+            call.result_use = [ResultUse::Forwarded; 3];
+            if let Some(pair) = pair {
+                call.results = pair.map(Some);
+            }
             continue;
         }
         let mut found = 0;
@@ -2568,16 +3126,24 @@ fn call_results(
                 Some(0)
             } else if abi.vec_results.first() == Some(&reg) {
                 Some(1)
+            } else if high == Some(reg) {
+                Some(2)
             } else {
                 None
             };
             if let Some(class) = class {
-                let level = if marks.marked(inst, SEMANTIC) && !call.likely_use.contains(reg) {
+                let high_used_as_primary = class == 2 && marks.marked(inst, PRIMARY_RESULT);
+                let level = if high_used_as_primary
+                    || (marks.marked(inst, SEMANTIC) && !call.likely_use.contains(reg))
+                {
                     ResultUse::Semantic
                 } else if semantic {
                     ResultUse::Likely
-                } else if marks.marked(inst, RESULT) || to_candidate {
-                    // Returned unchanged as this function's printed result: its callers decide.
+                } else if marks.marked(inst, RESULT)
+                    || to_candidate
+                    || (class == 2 && high_returned.get(inst.index()).is_some_and(|&m| m & RETURNED != 0))
+                {
+                    // Returned unchanged to this function's callers: their use decides.
                     ResultUse::Forwarded
                 } else {
                     ResultUse::None
@@ -2589,8 +3155,10 @@ fn call_results(
                 found += 1;
             }
         }
-        // Primary first.
-        if call.results[1] == candidates[0] && candidates[0].is_some() {
+        // A known pair stays a pair even if the caller consumes only one word.
+        if let Some(pair) = pair {
+            call.results = pair.map(Some);
+        } else if call.results[1] == candidates[0] && candidates[0].is_some() {
             call.results.swap(0, 1);
         }
     }
@@ -2644,6 +3212,167 @@ fn direct_uses(
     }
 }
 
+/// A presentation-only memory edge. Only cross disjoint stores measured in the same frame base;
+/// different bases or unclassified addresses can alias. Never search a predecessor block.
+fn reaching_stack_store_value(func: &Function, locations: &[Val], load: Inst) -> Option<Inst> {
+    let address = func.args(load)[0];
+    let location = locations[address.index()];
+    if !location.is_stack() {
+        return None;
+    }
+    let bytes = i64::from(func.ty(load).bits() / 8);
+    let mut previous = func.prev_inst(load);
+    // Bound the walk even for large blocks containing many live loads.
+    for _ in 0..64 {
+        let inst = previous?;
+        match func.op(inst) {
+            Op::Store => {
+                let [dest, value] = func.args(inst) else { return None };
+                let dest_location = locations[dest.index()];
+                let store_bytes = i64::from(func.ty(*value).bits() / 8);
+                if address == *dest || matches!(location, Val::Frame { .. }) && location == dest_location {
+                    return (bytes == store_bytes).then_some(*value);
+                }
+                match (location, dest_location) {
+                    (Val::Frame { base, off }, Val::Frame { base: other_base, off: other })
+                        if base == other_base && (other + store_bytes <= off || off + bytes <= other) => {}
+                    _ => return None,
+                }
+            }
+            Op::Call | Op::StoreCheckedIf => return None,
+            Op::Unknown if func.site(func.inst(inst).site()).mem == MemEffect::ReadWrite => return None,
+            Op::Intrinsic if !func.is_removable_when_unused(inst) => return None,
+            _ => {}
+        }
+        previous = func.prev_inst(inst);
+    }
+    None
+}
+
+/// Unlike the conservative snapshot reads, custom inputs need a positive use. A frame store
+/// alone does not distinguish an argument from a save, spill, or scratch push. A live reload can
+/// prove its reaching value; outgoing stores count through a proven callee argument.
+#[allow(clippy::too_many_arguments)]
+fn custom_params(
+    func: &Function,
+    cfg: &Cfg,
+    abi: &AbiDesc,
+    ctx: &InterfaceContext,
+    out: &mut Interface,
+    reads: RegSet,
+    result_regs: RegSet,
+    marks: &mut Relevance,
+    s: &mut PresentScratch,
+) {
+    if func.isa().ptr_bits != 32 {
+        return;
+    }
+    let candidates = reads.iter().filter(|&reg| is_custom_gpr(func.isa(), abi, reg)).fold(
+        RegSet::EMPTY,
+        |mut regs, reg| {
+            regs.insert(reg);
+            regs
+        },
+    );
+    if candidates.is_empty() {
+        return;
+    }
+    s.stack_addresses.run(func, cfg, abi.sp, &mut s.aligned_bases);
+    // The decoder gives unlifted instructions their read operands. An explicit load used by
+    // those operands (e.g. FILD's result used by opaque FMUL) can witness a store, but an opaque
+    // snapshot still cannot by itself prove a register parameter.
+    let mut opaque = false;
+    for &block in cfg.rpo() {
+        for inst in func.block_insts(block) {
+            if func.op(inst) == Op::Unknown
+                && func.site(func.inst(inst).site()).reason == UnknownReason::Unlifted
+                && !func.args(inst).is_empty()
+            {
+                marks.push_args(func, inst, OPAQUE_LOAD_USE);
+                opaque = true;
+            }
+        }
+    }
+    if opaque {
+        marks.seed_custom_from_opaque_loads(func, cfg);
+    }
+    result_roots(func, cfg, out.result.shape.bits, result_regs, marks, CUSTOM_INPUT);
+    for &block in cfg.rpo() {
+        for inst in func.block_insts(block) {
+            match func.op(inst) {
+                Op::Store => {
+                    let [address, value] = func.args(inst) else { continue };
+                    marks.push(*address, CUSTOM_INPUT);
+                    if !s.stack_addresses.vals[address.index()].is_stack() {
+                        marks.push(*value, CUSTOM_INPUT);
+                    }
+                }
+                // An opaque snapshot and a preserved exit value are not positive uses.
+                Op::Unknown | Op::Return => {}
+                Op::Call | Op::TailCall | Op::IndirectJump => {
+                    marks.push(func.args(inst)[0], CUSTOM_INPUT);
+                }
+                _ => {
+                    marks.common_roots(func, inst, CUSTOM_INPUT);
+                }
+            }
+        }
+    }
+    for call in &out.calls {
+        let callee = ctx
+            .callees
+            .map_or(Callee::Unknown, |c| c.callee(func.inst_va(call.call), call.target, call.tail));
+        for arg in out.call_args(call) {
+            let Some(value) = arg.value.filter(|_| !arg.unread) else { continue };
+            let proven = match callee {
+                Callee::Summary(sum, Evidence::Proven) if sum.known => match arg.loc {
+                    Loc::Reg(reg) => {
+                        sum.reads.contains(reg)
+                            && (sum.params.custom_registers().any(|r| r == reg)
+                                || ParamShape::slot_of(abi, reg).is_some_and(|k| {
+                                    k < 16 && (sum.params.present & !sum.params.likely) & (1 << k) != 0
+                                }))
+                    }
+                    Loc::Stack(off) => {
+                        let first = i64::from(abi.return_address_bytes + abi.shadow_space);
+                        off >= first && off - first < i64::from(sum.stack_bytes)
+                    }
+                },
+                Callee::Proto(proto, Evidence::Proven) => proto.params.iter().any(|p| p.loc == arg.loc),
+                _ => false,
+            };
+            if proven {
+                match arg.bits {
+                    0 => marks.push(value, CUSTOM_INPUT),
+                    bits => marks.push_low(value, CUSTOM_INPUT, u32::from(bits)),
+                }
+            }
+        }
+    }
+    marks.propagate_with_load_sources(func, cfg, CUSTOM_INPUT, |load| {
+        reaching_stack_store_value(func, &s.stack_addresses.vals, load)
+    });
+    // Register-id order is only for display. It says nothing about source argument positions.
+    for reg in candidates.iter() {
+        let entry = func.block_insts(func.entry()).find(|&inst| {
+            let data = func.inst(inst);
+            data.op == Op::EntryReg && data.reg() == reg
+        });
+        if entry.is_some_and(|inst| marks.marked(inst, CUSTOM_INPUT))
+            && !out.params.iter().any(|p| p.loc == Loc::Reg(reg))
+        {
+            out.params.push(Param {
+                loc: Loc::Reg(reg),
+                bits: 32,
+                class: ValueClass::Int,
+                evidence: Evidence::Proven,
+                used: true,
+                name: None,
+            });
+        }
+    }
+}
+
 /// The parameter list.
 #[allow(clippy::too_many_arguments)]
 fn params(
@@ -2658,7 +3387,7 @@ fn params(
     likely_from_callees: RegSet,
     summary_reads: RegSet,
     s: &mut PresentScratch,
-) {
+) -> bool {
     let slots = abi.int_args.len() + abi.vec_args.len();
     let mut used = 0u16;
     let mut likely = 0u16;
@@ -2747,9 +3476,13 @@ fn params(
                 }
             }
         }
-    } else {
+    } else if abi.stack_slot_bytes >= 8 {
         fill(0..ints);
         fill(ints..slots);
+    } else {
+        // Candidate register inputs are independent of the stack positions on Windows x86.
+        present = used;
+        present_likely = used & likely;
     }
     // A function that reads a stack parameter takes every register position before it (Win64:
     // the four positions; System V: the integer registers): those it does not read are unused
@@ -2757,7 +3490,9 @@ fn params(
     // (`f(a1, a2, a3, a4)` for `rcx, rdx, r8, [rsp+0x28]` where a caller's fourth argument goes
     // to `r9`).
     let first = i64::from(abi.return_address_bytes) + i64::from(abi.shadow_space);
-    let reads_stack = variadic.is_none()
+    let stride = i64::from(abi.stack_slot_bytes);
+    let reads_stack = stride >= 8
+        && variadic.is_none()
         && (s.handed_stack != 0
             || frame.inputs.iter().any(|i| i.area == Area::Incoming && i.offset >= first));
     if reads_stack {
@@ -2787,41 +3522,62 @@ fn params(
             name: None,
         });
     }
-    // Stack parameters: the incoming slots the function reads.
+    // Stack parameters: the incoming slots the function reads or exposes by address.
+    let mut address_only_stack = false;
     let top = frame
         .inputs
         .iter()
         .filter(|i| i.area == Area::Incoming && i.offset >= first)
-        .map(|i| (i.offset + i64::from(i.size.max(1)) - 1 - first) / 8)
+        .map(|i| (i.offset + i64::from(i.size.max(1)) - 1 - first) / stride)
         .chain((s.handed_stack != 0).then(|| i64::from(31 - s.handed_stack.leading_zeros())))
         .max();
     if let Some(top) = top.filter(|_| variadic.is_none()) {
         for slot in 0..=top.min(255) {
-            let off = first + 8 * slot;
+            let off = first + stride * slot;
             // The bytes of the slot's word the function reads (an input may cover two words:
             // a 16-byte copy of two parameters).
             let extent = frame
                 .inputs
                 .iter()
-                .filter(|i| i.offset < off + 8 && i.offset + i64::from(i.size) > off)
-                .map(|i| (i.offset + i64::from(i.size)).min(off + 8) - off)
+                .filter(|i| i.offset < off + stride && i.offset + i64::from(i.size) > off)
+                .map(|i| ((i.offset + i64::from(i.size)).min(off + stride) - off, i.address_only))
                 .max();
+            let address_only = extent.is_some_and(|(_, address_only)| address_only);
+            address_only_stack |= address_only;
             out.params.push(Param {
                 loc: Loc::Stack(off),
-                bits: extent.map_or(64, |bytes| ((bytes as u16) * 8).next_power_of_two().clamp(8, 64)),
+                bits: extent
+                    .map_or((stride * 8) as u16, |(bytes, _)| ((bytes as u16) * 8).next_power_of_two()),
                 class: ValueClass::Int,
-                evidence: Evidence::Proven,
+                evidence: if address_only { Evidence::Likely } else { Evidence::Proven },
                 used: extent.is_some(),
                 name: None,
             });
         }
     }
+    let first_stack_witness =
+        top.is_none() && frame.first_stack_read_witness.is_some() && variadic.is_none() && ctx.own.is_none();
+    if first_stack_witness {
+        out.params.push(Param {
+            loc: Loc::Stack(first),
+            bits: 32,
+            class: ValueClass::Int,
+            evidence: Evidence::Likely,
+            used: true,
+            name: None,
+        });
+    }
     out.params_evidence =
-        if present_likely != 0 || maybe & !present != 0 { Evidence::Likely } else { Evidence::Proven };
+        if present_likely != 0 || maybe & !present != 0 || address_only_stack || first_stack_witness {
+            Evidence::Likely
+        } else {
+            Evidence::Proven
+        };
     if let Some((proto, evidence)) = ctx.own {
         apply_own_prototype(abi, &proto, evidence, out, used);
     }
     params_extra(func, abi, summary_reads, out);
+    first_stack_witness
 }
 
 /// `Interface::params_extra` and where those registers go (`params_extra_why`): the argument
@@ -2985,7 +3741,7 @@ fn al_guarded(func: &Function, cfg: &Cfg, abi: &AbiDesc, entries: &[Option<Inst>
 /// caller's home area (`8 + 8k` from the entry stack pointer).
 fn variadic_start(func: &Function, abi: &AbiDesc) -> Option<(usize, i64)> {
     let ints = abi.int_args.len();
-    if ints == 0 || ints > 8 {
+    if abi.stack_slot_bytes != 8 || ints == 0 || ints > 8 {
         return None;
     }
     let sp = func
@@ -3209,16 +3965,18 @@ fn unread_values_from_parameters(func: &Function, abi: &AbiDesc, out: &mut Inter
 /// The function's own incoming stack slots its tail calls hand on to a callee that reads them
 /// (`PresentScratch::handed_stack`): the jumper's parameters, which its callers pass.
 fn handed_stack(abi: &AbiDesc, out: &Interface) -> u32 {
+    let stride = i64::from(abi.stack_slot_bytes);
     let first = i64::from(abi.return_address_bytes) + i64::from(abi.shadow_space);
     let mut handed = 0u32;
     for call in out.calls.iter().filter(|c| c.tail) {
         for arg in out.call_args(call) {
-            if let (None, Some((offset, _)), false) = (arg.value, arg.slot, arg.unread)
+            if let (None, Some(StackArgLoad::Frame { offset, .. }), false) =
+                (arg.value, arg.stack_load, arg.unread)
                 && offset >= first
-                && (offset - first) % 8 == 0
-                && (offset - first) / 8 < 32
+                && (offset - first) % stride == 0
+                && (offset - first) / stride < 32
             {
-                handed |= 1 << ((offset - first) / 8);
+                handed |= 1 << ((offset - first) / stride);
             }
         }
     }
@@ -3227,11 +3985,12 @@ fn handed_stack(abi: &AbiDesc, out: &Interface) -> u32 {
 
 /// The stack slots below `slots` that the function does not read (`ParamShape::stack_unread`).
 fn stack_unread(abi: &AbiDesc, frame: &FrameInfo, slots: u8) -> u32 {
+    let stride = i64::from(abi.stack_slot_bytes);
     let first = i64::from(abi.return_address_bytes) + i64::from(abi.shadow_space);
     let mut unread = 0u32;
     for k in 0..u32::from(slots).min(32) {
-        let lo = first + 8 * i64::from(k);
-        if !frame.inputs.iter().any(|i| i.offset < lo + 8 && i.offset + i64::from(i.size) > lo) {
+        let lo = first + stride * i64::from(k);
+        if !frame.inputs.iter().any(|i| i.offset < lo + stride && i.offset + i64::from(i.size) > lo) {
             unread |= 1 << k;
         }
     }
@@ -3250,7 +4009,8 @@ fn prepared_width(abi: &AbiDesc, reg: RegId, prepared: Option<u16>) -> u16 {
 /// (a constant, or a zero extension).
 fn prepared_low_bits(func: &Function, value: Inst) -> Option<u16> {
     let data = func.inst(value);
-    if !data.lane().is_scalar() || func.ty(value).bits() != 64 {
+    let bits = func.ty(value).bits();
+    if !data.lane().is_scalar() || !matches!(bits, 32 | 64) {
         return None;
     }
     let args = func.args(value);
@@ -3270,7 +4030,9 @@ fn prepared_low_bits(func: &Function, value: Inst) -> Option<u16> {
                 }
                 let Some(mask) = func.args(base).iter().find_map(|&m| func.const_u64(m)) else { continue };
                 for w in [8u32, 16] {
-                    if mask == !((1u64 << w) - 1) && part_bits(part).is_some_and(|b| b <= w) {
+                    if mask == (u64::MAX >> (64 - bits)) & !((1u64 << w) - 1)
+                        && part_bits(part).is_some_and(|b| b <= w)
+                    {
                         return Some(w as u16);
                     }
                 }
@@ -3281,7 +4043,7 @@ fn prepared_low_bits(func: &Function, value: Inst) -> Option<u16> {
     }
 }
 
-fn shape_of(abi: &AbiDesc, out: &Interface) -> ParamShape {
+fn shape_of(func: &Function, abi: &AbiDesc, out: &Interface) -> ParamShape {
     let mut shape =
         ParamShape { variadic: out.variadic, al_guarded: out.al_guarded, ..ParamShape::default() };
     for reg in out.params_extra.iter() {
@@ -3312,10 +4074,14 @@ fn shape_of(abi: &AbiDesc, out: &Interface) -> ParamShape {
                         shape.int_widths |=
                             super::width_code((1u128 << p.bits.min(64)) - 1, false) << (2 * k);
                     }
+                } else if p.evidence == Evidence::Proven && is_custom_gpr(func.isa(), abi, reg) {
+                    shape.custom_gprs |= 1 << reg.index();
                 }
             }
             Loc::Stack(off) => {
-                let slot = ((off - first) / 8 + 1).clamp(0, 255) as u8;
+                let stride = i64::from(abi.stack_slot_bytes);
+                let size = if stride < 8 { i64::from(u32::from(p.bits).div_ceil(8)).max(1) } else { 1 };
+                let slot = ((off + size - 1 - first) / stride + 1).clamp(0, 255) as u8;
                 shape.stack_slots = shape.stack_slots.max(slot);
             }
         }

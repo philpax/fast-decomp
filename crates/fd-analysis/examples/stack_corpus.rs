@@ -73,6 +73,7 @@ fn reason_name(reason: MemoryReason) -> &'static str {
         MemoryReason::Aligned => "aligned base",
         MemoryReason::ReturnAddress => "return address",
         MemoryReason::Shape => "partial overlap / mixed widths",
+        MemoryReason::CheckedWrite => "possible checked write",
         MemoryReason::Escaped => "escaped",
         MemoryReason::BelowCall => "live below a call",
         MemoryReason::EntryLoop => "entry loop",
@@ -112,6 +113,7 @@ fn run_file(
         Abi::Win64 => fd_libdata::Abi::Win64,
         Abi::SysV => fd_libdata::Abi::SysV,
         Abi::Darwin => fd_libdata::Abi::DarwinArm64,
+        Abi::Win32 | Abi::SysV32 => return Err("stack_corpus uses x86-64 fixtures".into()),
     });
     let noreturn_import = |name: &str, library: Option<&str>| lib.is_noreturn(name, library);
     let noreturn_symbol = |name: &str| lib.is_noreturn_symbol(name);

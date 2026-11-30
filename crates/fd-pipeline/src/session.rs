@@ -8,8 +8,9 @@ use std::time::{Duration, Instant};
 use fd_core::Va;
 use fd_discover::{DiscoverError, FuncId, Program};
 use fd_image::{Abi, Image, LoadError};
-use fd_ir::AbiDesc;
+use fd_ir::{AbiDesc, IsaDesc};
 use fd_libdata::Library;
+use fd_x86::Mode;
 
 use crate::cnames::Classes;
 use crate::context::AnalysisFacts;
@@ -136,6 +137,7 @@ pub struct Session {
     image: Image,
     program: Program,
     abi: &'static AbiDesc,
+    mode: Mode,
     toolchain: fd_image::Toolchain,
     library: Option<&'static Library>,
     options: Options,
@@ -253,11 +255,13 @@ impl Session {
             Some(compiler) => fd_image::Toolchain { compiler, evidence: "stated on the command line" },
             None => image.toolchain(),
         };
-        let (abi, library): (&'static AbiDesc, _) = match image.abi() {
-            Abi::Win64 => (&fd_x86::WIN64, Some(Library::for_abi(fd_libdata::Abi::Win64))),
-            Abi::SysV => (&fd_x86::SYSV, Some(Library::for_abi(fd_libdata::Abi::SysV))),
+        let (mode, abi, library): (_, &'static AbiDesc, _) = match image.abi() {
+            Abi::Win64 => (Mode::Long, &fd_x86::WIN64, Some(Library::for_abi(fd_libdata::Abi::Win64))),
+            Abi::SysV => (Mode::Long, &fd_x86::SYSV, Some(Library::for_abi(fd_libdata::Abi::SysV))),
+            Abi::Win32 => (Mode::Ia32, &fd_x86::WIN32, None),
+            Abi::SysV32 => (Mode::Ia32, &fd_x86::SYSV32, None),
             // Discovery refuses the architecture below; no x86 ABI applies.
-            Abi::Darwin => (&fd_x86::SYSV, None),
+            Abi::Darwin => (Mode::Long, &fd_x86::SYSV, None),
         };
         let clock = Instant::now();
         let cpu_before = if fd_core::prof::enabled() { crate::sys::process_cpu_nanos() } else { None };
@@ -272,6 +276,7 @@ impl Session {
             debug.info.as_ref().map_or_else(Vec::new, |info| info.functions.iter().map(|f| f.va).collect());
         let discover_options = fd_discover::Options {
             noreturn_import: &noreturn,
+            win32_import_preserves_nonvolatile: &crate::resolver::win32_import_preserves_nonvolatile,
             debug_entries: &debug_entries,
             ..fd_discover::Options::default()
         };
@@ -311,6 +316,7 @@ impl Session {
             image,
             program,
             abi,
+            mode,
             toolchain,
             library,
             options: options.clone(),
@@ -503,7 +509,7 @@ impl Session {
         ident: &str,
         except: Option<Va>,
     ) -> Option<String> {
-        if !crate::cnames::usable(ident) {
+        if !crate::cnames::usable(ident, self.mode) {
             return Some(format!(
                 "`{ident}` is a name the decompiled text uses itself (a keyword, a type, or the emitter's `v1`, `a1`, `local_18`, `sub_...`, `g_...` forms)"
             ));
@@ -588,9 +594,17 @@ impl Session {
         &self.program
     }
 
-    /// The calling convention of the image (System V for ELF, Windows x64 for PE).
+    /// The calling convention family of the image.
     pub fn abi(&self) -> &'static AbiDesc {
         self.abi
+    }
+
+    pub(crate) fn mode(&self) -> Mode {
+        self.mode
+    }
+
+    pub fn isa(&self) -> &'static IsaDesc {
+        self.mode.isa()
     }
 
     /// The compiler family the image was built with and what says so (the image's marks, or
@@ -607,7 +621,7 @@ impl Session {
         match self.toolchain.compiler {
             fd_image::Compiler::Msvc => true,
             fd_image::Compiler::Gnu => false,
-            fd_image::Compiler::Unknown => self.abi.args_share_positions,
+            fd_image::Compiler::Unknown => self.image.format() == fd_image::Format::Pe,
         }
     }
 
@@ -937,7 +951,7 @@ impl Session {
 
     /// A worker: the reusable state for processing functions on one thread.
     pub fn new_worker(&self) -> Worker {
-        Worker::new()
+        Worker::with_isa(self.isa())
     }
 
     /// Decompiles one function. Its callees are processed first (bottom-up, only as far as

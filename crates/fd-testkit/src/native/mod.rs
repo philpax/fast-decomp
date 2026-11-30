@@ -4,9 +4,9 @@
 //! caller-supplied [`CpuState`] and [`Memory`], and reports the state and memory afterwards. It is
 //! the ground truth of validity check V1 (lifter + IR interpreter versus the CPU).
 //!
-//! Supported on x86-64 Linux. Elsewhere (or with the crate feature `no-native`, which exists to
-//! test exactly that) [`NativeRunner::new`] returns [`Error::Unsupported`], so tests skip: see
-//! [`skip_without_native!`](crate::skip_without_native).
+//! Supported on x86-64 Linux, with separate constructors for [64-bit](NativeRunner::new) and
+//! [32-bit](NativeRunner::new_ia32) code. Elsewhere (or with the crate feature `no-native`) both
+//! return [`Error::Unsupported`]; see [`skip_without_native!`](crate::skip_without_native).
 
 use std::fmt;
 
@@ -22,6 +22,12 @@ mod imp;
 #[cfg(not(all(target_os = "linux", target_arch = "x86_64", not(feature = "no-native"))))]
 #[path = "unsupported.rs"]
 mod imp;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    X64,
+    Ia32,
+}
 
 /// The signal a faulting instruction raised.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -169,7 +175,7 @@ pub enum Error {
         requested: u64,
         limit: u64,
     },
-    /// The state cannot be installed (reserved MXCSR bits, segment base out of range).
+    /// The state cannot be installed in the selected mode.
     BadState(String),
     /// The child did not stop within the time limit; it was killed.
     Timeout,
@@ -222,9 +228,19 @@ pub struct NativeRunner {
 }
 
 impl NativeRunner {
-    /// Starts the execution child.
+    /// Starts the execution child for x86-64 code.
     pub fn new() -> Result<Self, Error> {
-        Ok(Self { inner: imp::Runner::new()? })
+        Ok(Self { inner: imp::Runner::new(Mode::X64)? })
+    }
+
+    /// Starts the execution child for IA-32 code in Linux's compatibility mode.
+    ///
+    /// Code and memory regions must be below 4 GiB. The first eight GPR slots hold the 32-bit
+    /// registers, and `rip` holds EIP. The high halves of those GPRs and slots 8–15 of the GPR
+    /// and vector arrays are ignored on input and zero on output. Segments are flat (FS/GS bases
+    /// must be zero); changing segments or switching code mode is not modeled.
+    pub fn new_ia32() -> Result<Self, Error> {
+        Ok(Self { inner: imp::Runner::new(Mode::Ia32)? })
     }
 
     /// Whether this host can execute natively at all.

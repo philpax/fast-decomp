@@ -3,7 +3,7 @@
 use std::borrow::Cow;
 
 use fd_core::{DiagCode, Diagnostic, Severity, Va};
-use fd_image::SymbolKind;
+use fd_image::{Abi, Arch, SymbolKind};
 use rayon::prelude::*;
 
 use crate::code::NONE;
@@ -28,7 +28,7 @@ fn thunk_import(func: &Func) -> u32 {
 }
 
 impl<I: Isa> Driver<'_, I> {
-    pub fn finish(mut self) -> (Program, Timings) {
+    pub fn finish(mut self, options: &crate::Options<'_>) -> (Program, Timings) {
         let start = Instant::now();
         let [in_functions, padding, data_bytes, unreached, unreachable, unexplained] = self.coverage();
         self.timings.add("discover.coverage", start.elapsed().as_secs_f64());
@@ -69,7 +69,17 @@ impl<I: Isa> Driver<'_, I> {
                     return None;
                 }
                 let bytes = ctx.space.bytes_from(block.start)?.get(..(block.end() - block.start) as usize)?;
-                Some((index as u32, I::thunk_shape(bytes, ctx.space.va(block.start))?))
+                let thunk = I::thunk_shape(bytes, ctx.space.va(block.start))?;
+                if image.arch() == Arch::X86
+                    && let Thunk::ThisAdjust { target, .. } = thunk
+                {
+                    // A tail block can still point at an address discovery could not make a function.
+                    let exit = block.exit_targets()[0]?;
+                    if image.abi() != Abi::Win32 || ctx.space.va(exit) != target.0 || id_of(exit).is_none() {
+                        return None;
+                    }
+                }
+                Some((index as u32, thunk))
             })
             .collect();
         // Funclets the exception-handling data lists, when both ends are functions.
@@ -154,6 +164,15 @@ impl<I: Isa> Driver<'_, I> {
             diagnostics: Vec::new(),
             stats: Stats::default(),
         };
+        if image.abi() == Abi::Win32 && !ctx.imports.is_empty() {
+            program.import_sites = crate::iat::register_calls(
+                ctx,
+                &funcs,
+                &thunks,
+                self.address_taken_targets(),
+                options.win32_import_preserves_nonvolatile,
+            );
+        }
         let mut callers_of = vec![0u32; funcs.len() + 1];
         for (index, f) in funcs.iter().enumerate() {
             let data = &f.data;

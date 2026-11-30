@@ -1,6 +1,6 @@
 //! Tokens of the `types.h` dialect: C's identifiers, integer literals and punctuation, plus `@`
-//! (explicit offsets and sizes) and `::` (C++-qualified names). Comments and preprocessor lines
-//! are skipped (a preprocessor line is reported by the parser, not here).
+//! (explicit offsets and sizes) and `::` (C++-qualified names). Comments are skipped; the parser
+//! handles preprocessor lines.
 
 /// A position in a source text: 1-based line and column (in characters).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
@@ -37,6 +37,12 @@ const PUNCT: &[&str] = &[
 /// Tokens of `text`, or the location of what cannot be read.
 pub fn lex(text: &str) -> Result<Vec<Token<'_>>, (Loc, String)> {
     let mut tokens = Vec::new();
+    lex_into(text, &mut tokens)?;
+    Ok(tokens)
+}
+
+/// Retains the token prefix on error, so a recognized directive can diagnose bad arguments.
+pub(super) fn lex_into<'s>(text: &'s str, tokens: &mut Vec<Token<'s>>) -> Result<(), (Loc, String)> {
     let bytes = text.as_bytes();
     let mut at = 0usize;
     let mut line = 1u32;
@@ -146,7 +152,7 @@ pub fn lex(text: &str) -> Result<Vec<Token<'_>>, (Loc, String)> {
             }
         }
     }
-    Ok(tokens)
+    Ok(())
 }
 
 /// A C integer literal (decimal, `0x` hexadecimal, `0b` binary, `0` octal; suffixes `u`, `l`,

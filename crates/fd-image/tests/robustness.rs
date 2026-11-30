@@ -664,3 +664,13 @@ fn images_based_at_the_top_of_the_address_space() {
     }
     assert!(tally.mutants > 20 && tally.loaded > 0);
 }
+
+#[test]
+fn ia32_fixtures_survive_mutation() {
+    for (name, bytes) in [
+        ("synthetic PE32", synth::pe32_imports_tls_relocs().build()),
+        ("synthetic ELF32", synth::elf32_dynamic().0),
+    ] {
+        assert!(mutate(name, &bytes).with_warnings > 0);
+    }
+}

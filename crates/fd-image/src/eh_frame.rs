@@ -3,7 +3,7 @@
 //! Call-frame instructions are not interpreted; only what bounds functions is read. Handles the
 //! 32 and 64-bit record lengths, CIE versions 1, 3 and 4, the `z`, `R`, `P`, `L`, `S`, `B`, `G` and
 //! `eh` augmentations, and every pointer encoding except the text- and function-relative bases
-//! (which compilers for x86-64 do not emit in `.eh_frame`).
+//! (not emitted by ordinary x86 compiler output).
 
 use crate::build::Builder;
 use crate::read::{self, Cursor};
@@ -42,27 +42,34 @@ fn read_encoded(
     if encoding == DW_EH_PE_OMIT {
         return None;
     }
+    let width = b.word_size();
     let base = match encoding & 0x70 {
         0 => 0,
         DW_EH_PE_PCREL => field_va,
         DW_EH_PE_DATAREL => datarel,
         DW_EH_PE_ALIGNED => {
-            c.skip(field_va.wrapping_neg() & 7)?;
+            c.skip(field_va.wrapping_neg() & (width - 1))?;
             0
         }
         _ => return None,
     };
     let raw = match encoding & 0x0f {
+        0x00 if width == 4 => u64::from(c.u32()?),
         0x00 | 0x04 | 0x0c => c.u64()?,
         0x01 => c.uleb()?,
         0x02 => c.u16()? as u64,
         0x03 => c.u32()? as u64,
+        0x08 if width == 4 => c.u32()? as i32 as u64,
+        0x08 => c.u64()?,
         0x09 => c.sleb()? as u64,
         0x0a => c.u16()? as i16 as u64,
         0x0b => c.u32()? as i32 as u64,
         _ => return None,
     };
     let mut value = base.wrapping_add(raw);
+    if width == 4 {
+        value = u64::from(value as u32);
+    }
     if encoding & DW_EH_PE_INDIRECT != 0 && raw != 0 {
         value = b.va_pointer(value)?;
     }
@@ -70,14 +77,14 @@ fn read_encoded(
 }
 
 /// Address of `.eh_frame` as recorded in `.eh_frame_hdr` (the `PT_GNU_EH_FRAME` segment).
-pub(crate) fn start_from_hdr(b: &Builder<'_>, hdr_va: u64) -> Option<u64> {
-    let hdr = b.va_slice(hdr_va, 4)?;
-    let (version, ptr_encoding) = (hdr[0], hdr[1]);
+pub(crate) fn start_from_hdr(b: &Builder<'_>, hdr_va: u64, hdr_size: u64) -> Option<u64> {
+    let hdr = b.va_slice(hdr_va, hdr_size)?;
+    let &[version, ptr_encoding, ..] = hdr.get(..4)? else { return None };
     if version != 1 {
         return None;
     }
     let field_va = hdr_va.checked_add(4)?;
-    let mut c = Cursor::new(b.t.map.tail(b.data, field_va)?);
+    let mut c = Cursor::at(hdr, 4);
     read_encoded(b, &mut c, ptr_encoding, field_va, hdr_va).map(|p| p.value)
 }
 
@@ -101,13 +108,16 @@ fn parse_cie(b: &Builder<'_>, table: &[u8], table_va: u64, pos: usize, datarel: 
         return None; // not a CIE
     }
     let version = c.u8()?;
+    if !matches!(version, 1 | 3 | 4) {
+        return None;
+    }
     let augmentation = c.cstr()?;
-    if version == 4 {
-        c.skip(2)?; // address_size, segment_selector_size
+    if version == 4 && (u64::from(c.u8()?) != b.word_size() || c.u8()? != 0) {
+        return None;
     }
     let mut chars = augmentation;
     if chars.starts_with(b"eh") {
-        c.skip(8)?; // the obsolete EH data word
+        c.skip(b.word_size())?; // the obsolete EH data word
         chars = chars.get(2..)?;
     }
     c.uleb()?; // code alignment factor
@@ -120,7 +130,12 @@ fn parse_cie(b: &Builder<'_>, table: &[u8], table_va: u64, pos: usize, datarel: 
     let mut cie = Cie { fde_encoding: 0, lsda_encoding: DW_EH_PE_OMIT, sized_augmentation: false };
     let Some((b'z', rest)) = chars.split_first() else { return Some(cie) };
     cie.sized_augmentation = true;
-    c.uleb()?; // augmentation data length
+    let len = usize::try_from(c.uleb()?).ok()?;
+    let augmentation_end = c.pos().checked_add(len)?;
+    if augmentation_end > end {
+        return None;
+    }
+    let mut c = Cursor::at(table.get(..augmentation_end)?, c.pos());
     for &ch in rest {
         match ch {
             b'R' => cie.fde_encoding = c.u8()?,
@@ -211,7 +226,11 @@ fn fde(
     if cie.sized_augmentation {
         let augmentation_len = usize::try_from(c.uleb()?).ok()?;
         instructions = c.pos().checked_add(augmentation_len)?;
+        if instructions > end {
+            return None;
+        }
         if cie.lsda_encoding != DW_EH_PE_OMIT {
+            let mut c = Cursor::at(table.get(..instructions)?, c.pos());
             let field_va = va_of(&c);
             if let Some(p) = read_encoded(b, &mut c, cie.lsda_encoding, field_va, datarel)
                 && p.raw != 0
@@ -229,9 +248,13 @@ fn fde(
     // CIE's initial one already at the first instruction of the range.
     const DEF_CFA: [u8; 6] = [0x0c, 0x0d, 0x0e, 0x0f, 0x12, 0x13];
     let frame_at_start = table.get(instructions).is_some_and(|op| instructions < end && DEF_CFA.contains(op));
+    let range_end = start.saturating_add(size);
+    if b.word_size() == 4 && range_end > u64::from(u32::MAX) + 1 {
+        return None;
+    }
     let hint = FuncHint {
         start,
-        end: start.saturating_add(size),
+        end: range_end,
         source: HintSource::EhFrame,
         flags: if frame_at_start { HintFlags::FRAME_AT_START } else { HintFlags::NONE },
         unwind: crate::build::NO_INDEX,
@@ -506,11 +529,12 @@ mod tests {
         hdr.extend((0x2100u32 - 0x2004).to_le_bytes());
         hdr.resize(16, 0);
         let b = builder(&hdr);
-        assert_eq!(start_from_hdr(&b, TABLE_VA), Some(0x2100));
+        assert_eq!(start_from_hdr(&b, TABLE_VA, hdr.len() as u64), Some(0x2100));
+        assert_eq!(start_from_hdr(&b, TABLE_VA, 6), None, "pointer extends past the declared header");
         let mut v2 = hdr.clone();
         v2[0] = 2;
-        assert_eq!(start_from_hdr(&builder(&v2), TABLE_VA), None);
-        assert_eq!(start_from_hdr(&builder(&hdr[..6]), TABLE_VA), None);
-        assert_eq!(start_from_hdr(&b, 0x5000), None);
+        assert_eq!(start_from_hdr(&builder(&v2), TABLE_VA, v2.len() as u64), None);
+        assert_eq!(start_from_hdr(&builder(&hdr[..6]), TABLE_VA, hdr.len() as u64), None);
+        assert_eq!(start_from_hdr(&b, 0x5000, hdr.len() as u64), None);
     }
 }

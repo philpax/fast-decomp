@@ -13,9 +13,8 @@ use crate::worker::Use;
 /// What the first pass recorded about one function.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct DemandRecord {
-    /// Per direct call or tail call: the callee and the use of its integer and vector result
-    /// registers.
-    pub(crate) uses: Box<[(FuncId, [Use; 2])]>,
+    /// Per direct call or tail call: the callee and the use of its result registers.
+    pub(crate) uses: Box<[(FuncId, [Use; 3])]>,
     /// Per direct call or tail call of a callee whose parameter list is "at least these": the
     /// callee, the argument slots beyond its list the call sets for it, those it holds a
     /// constant in that may be older than the call, those that hold another value of the
@@ -35,6 +34,7 @@ pub(crate) struct DemandRecord {
     /// vector (1) result register, or `void` with a weak candidate in the integer register
     /// ([`WEAK_CANDIDATE`]): return demand can change it.
     pub(crate) sensitive: Option<u8>,
+    pub(crate) pair_dependencies: Box<[Va]>,
     /// Per direct call of a callee with a summary that shows something: what the function passes
     /// and how it uses the result (kind demand, TYPES.md section 3a).
     pub(crate) kinds: Box<[CallKind]>,
@@ -58,7 +58,7 @@ pub(crate) const UNUSED_VOIDS: u8 = 3;
 impl DemandRecord {
     pub(crate) fn new(
         program: &Program,
-        calls: &[(Va, [Use; 2], [u16; 6])],
+        calls: &[(Va, [Use; 3], [u16; 6])],
         guesses: &[crate::worker::Guess],
         vcall_uses: &[(u64, [Use; 2])],
         addresses: &[u64],
@@ -90,7 +90,16 @@ impl DemandRecord {
                 program.function_at(k.target).map(|f| CallKind(f, k.ptr_args, k.other_args, result))
             })
             .collect();
-        DemandRecord { uses, extra, guesses, vcall_uses: vcall_uses.into(), taken, sensitive, kinds }
+        DemandRecord {
+            uses,
+            extra,
+            guesses,
+            vcall_uses: vcall_uses.into(),
+            taken,
+            sensitive,
+            kinds,
+            ..Self::default()
+        }
     }
 }
 
@@ -129,14 +138,14 @@ pub(crate) fn kinds(n: usize, records: &[Option<&DemandRecord>]) -> Vec<KindDema
 /// Per function, whether every caller is known and there is one: the function is not
 /// exported, not an entry point, not the target of a relocated pointer, its address is used as a
 /// value by no function, every function calling it was processed, and it has a direct caller.
-/// Also per function and result register (integer, vector) the strongest use a caller makes of
+/// Also per function and result register (integer, vector, IA-32 high word) the strongest use a caller makes of
 /// it beyond forwarding it, and the forwarding edges (callee, caller, register).
 #[allow(clippy::type_complexity)]
 fn callers(
     program: &Program,
     image: &Image,
     records: &[Option<&DemandRecord>],
-) -> (Vec<bool>, [Vec<Use>; 2], Vec<(FuncId, FuncId, usize)>) {
+) -> (Vec<bool>, [Vec<Use>; 3], Vec<(FuncId, FuncId, usize)>) {
     let n = program.num_functions();
     let mut open = vec![false; n];
     let mark = |va: u64, open: &mut Vec<bool>| {
@@ -156,7 +165,10 @@ fn callers(
         mark(slot.target, &mut open);
     }
     let mut forwards: Vec<(FuncId, FuncId, usize)> = Vec::new();
-    let mut level = [vec![Use::None; n], vec![Use::None; n]];
+    let mut level = [vec![Use::None; n], vec![Use::None; n], Vec::new()];
+    if image.arch() == fd_image::Arch::X86 {
+        level[2].resize(n, Use::None);
+    }
     let mut has_callers = vec![false; n];
     for (caller, record) in records.iter().enumerate() {
         let Some(record) = record else { continue };
@@ -166,6 +178,9 @@ fn callers(
         for &(callee, uses) in record.uses.iter() {
             has_callers[callee.index()] = true;
             for (class, &use_) in uses.iter().enumerate() {
+                if level[class].is_empty() {
+                    continue;
+                }
                 if use_ == Use::Forwarded {
                     forwards.push((callee, FuncId::from_u32(caller as u32), class));
                 } else if use_ > Use::Forwarded {
@@ -238,7 +253,7 @@ pub(crate) fn compute(
     // passes they take, not the result.
     let (complete, mut levels, mut edges) = callers(program, image, records);
     let node = |family: usize| FuncId::from_u32((n + family) as u32);
-    for level in levels.iter_mut() {
+    for level in levels.iter_mut().filter(|level| !level.is_empty()) {
         level.resize(n + slots.len(), Use::None);
     }
     let mut families_of = vec![0u8; n];
@@ -277,8 +292,8 @@ pub(crate) fn compute(
             }
         }
     }
-    let mut per_class: [Vec<ResultDemand>; 2] = [Vec::new(), Vec::new()];
-    for (class, level) in levels.iter_mut().enumerate() {
+    let mut per_class: [Vec<ResultDemand>; 3] = Default::default();
+    for (class, level) in levels.iter_mut().enumerate().filter(|(_, level)| !level.is_empty()) {
         if class == 0 {
             for &(callee, caller, c) in &edges {
                 if c == 0
@@ -334,10 +349,58 @@ pub(crate) fn compute(
                 ResultDemand::Unknown if slot_void[f] => ResultDemand::Unused,
                 other => other,
             };
-            ResultDemands { int, vec: per_class[1][f] }
+            ResultDemands {
+                int,
+                vec: per_class[1][f],
+                high: per_class[2].get(f).copied().unwrap_or_default(),
+            }
         })
         .collect();
     (demands, complete, slot_void)
+}
+
+/// IA-32 pairs established by a caller's use of the high word, and by forwarding those pairs.
+/// Resolve before rendering any caller so its projections agree with the callee's declaration.
+pub(crate) fn return_pairs(
+    program: &Program,
+    summaries: &[std::sync::OnceLock<Summary>],
+    records: &[Option<&DemandRecord>],
+    demands: &[ResultDemands],
+) -> Vec<bool> {
+    let mut pairs = vec![false; summaries.len()];
+    let mut work = Vec::new();
+    for (f, summary) in summaries.iter().enumerate() {
+        if summary.get().is_some_and(|s| {
+            s.result.high.is_some()
+                || (s.result.pair_candidate && demands[f].high == ResultDemand::UsedProven)
+        }) {
+            pairs[f] = true;
+            work.push(f);
+        }
+    }
+    let mut remaining = vec![0; summaries.len()];
+    let mut dependents = vec![Vec::new(); summaries.len()];
+    for (f, record) in records.iter().enumerate() {
+        let Some(record) = record.filter(|_| !pairs[f]) else { continue };
+        remaining[f] = record.pair_dependencies.len();
+        for &target in &record.pair_dependencies {
+            if let Some(callee) = program.function_at(target) {
+                dependents[callee.index()].push(f);
+            }
+        }
+    }
+    // Each established pair unlocks its dependents once. Missing targets and unseeded
+    // cycles leave their dependency count above zero.
+    while let Some(callee) = work.pop() {
+        for &dependent in &dependents[callee] {
+            remaining[dependent] -= 1;
+            if remaining[dependent] == 0 {
+                pairs[dependent] = true;
+                work.push(dependent);
+            }
+        }
+    }
+    pairs
 }
 
 /// Passed-on parameters (INTERFACE.md section 3): per function, the argument slots its summary
@@ -580,7 +643,7 @@ fn presented_differs(
 ) -> bool {
     let shape = callee.params;
     let present = shape.present | gained;
-    if stack != shape.stack_slots {
+    if stack != shape.stack_slots || shape.custom_gprs != 0 {
         return true;
     }
     for k in 0..16 {
@@ -608,7 +671,7 @@ fn presented_differs(
 }
 
 /// The part of `demand` the function's own evidence left open: the result when its kind is
-/// undecided (an integer register's 64-bit value), the parameter slots of undecided kind.
+/// undecided (an integer register's pointer-width value), the parameter slots of undecided kind.
 pub(crate) fn new_kinds(abi: &fd_ir::AbiDesc, summary: &Summary, demand: KindDemand) -> KindDemand {
     use fd_analysis::types::Kind;
     let shape = &summary.types;
@@ -616,7 +679,8 @@ pub(crate) fn new_kinds(abi: &fd_ir::AbiDesc, summary: &Summary, demand: KindDem
     let result_ptr = demand.result_ptr
         && shape.result == Kind::Unknown
         && result.kind == ResultKind::Value
-        && result.bits == 64
+        && result.high.is_none()
+        && u32::from(result.bits) == abi.return_address_bytes * 8
         && result.reg.is_some_and(|reg| abi.int_results.contains(&reg));
     let mut param_ptr = 0u16;
     for slot in 0..abi.int_args.len().min(16) {
@@ -647,7 +711,7 @@ mod tests {
     /// A caller's record: per call the callee and what the call holds in the callee's extra
     /// slots (set, constant, prepared, set again, forwards).
     fn record(calls: &[(u32, [u16; 4], u32)]) -> DemandRecord {
-        let uses = calls.iter().map(|c| (FuncId::from_u32(c.0), [Use::None; 2])).collect();
+        let uses = calls.iter().map(|c| (FuncId::from_u32(c.0), [Use::None; 3])).collect();
         let extra = calls
             .iter()
             .map(|&(callee, [set, constant, prepared, again], forwards)| {

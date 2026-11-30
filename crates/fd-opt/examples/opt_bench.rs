@@ -106,6 +106,7 @@ static ABI: AbiDesc = AbiDesc {
     red_zone: 128,
     call_clobbers: CLOBBERS,
     stack_align: 16,
+    stack_slot_bytes: 8,
     return_address_bytes: 8,
     link: None,
     entry_values: &[],

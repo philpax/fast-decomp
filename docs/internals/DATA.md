@@ -60,9 +60,10 @@ writable data never does, however constant it looks; GOT entries of imports neve
 optimized function would compare a folded constant with the interpreter's random background
 memory. The worker records every `(address, length)` the simplifier read and gives the checker the
 *image's* bytes at those addresses (read again, not taken from the fold):
-`EquivChecker::fixed_memory()`. Fixed bytes are written after each memory reset and again after
-every call or unknown effect, so the scribbling oracle cannot change them either (a callee cannot
-write read-only memory). A wrong fold is a difference: `fd-opt/tests/memory.rs` (a memory that
+`EquivChecker::fixed_memory()`. The checker installs those bytes as read-only after each memory
+reset, so neither a scribbling oracle nor a store made through a randomized pointer can change
+them. The interpreter still compares the full store events; it does not simulate memory faults.
+A wrong fold is a difference: `fd-opt/tests/memory.rs` (a memory that
 answers the bytes of the next address, for a returned value, a stored one, a call target and a
 128-bit value) and `fd-pipeline` `a_wrong_fold_fails_verification` (the pipeline's memory
 deliberately flips a byte: both folding functions fail `verify(equiv)`) check it.

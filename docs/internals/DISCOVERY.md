@@ -1,7 +1,7 @@
 # fd-discover: functions, control flow, call graph
 
-`fd-discover` turns an `fd_image::Image` (x86-64 PE or ELF) into a `Program`: every function it can
-find with its block graph, the direct call graph, the call sites that go to imports, per-function
+`fd-discover` turns an x86 or x86-64 PE or ELF `fd_image::Image` into a `Program`. It holds each
+function's block graph, the direct call graph, the call sites that go to imports, per-function
 `noreturn`, diagnostics and counters. It is the first stage that touches every byte of the code, so it
 is parallel and its result does not depend on the number of threads. Code: `crates/fd-discover/src/`.
 
@@ -26,6 +26,12 @@ information: the pipeline passes those of a matching PDB or of DWARF), `use_hint
 symbols, unwind records and debug entries, the path every image without them takes anyway),
 `unproven_tables`, `pointer_scan`, `gap_scan`.
 `discover_timed` also returns the time per phase.
+
+IA-32 decoding uses the image mode, including for padding and import jumps. PE32 has
+absolute four-byte IAT slots, and the entry heuristics recognize `mov edi, edi` behind
+function fill. ELF32 PLT identity can come from the loader's import-stub table. IA-32 jump
+table recovery requires a proven bound for a table of absolute four-byte entries, or of
+signed four-byte offsets from a proved constant on ELF32. Ambiguous targets remain unresolved.
 
 ## Data model
 
@@ -53,8 +59,14 @@ symbols, unwind records and debug entries, the path every image without them tak
   no edge.
 - **Imports.** `program.import_at(site)` is the import a call or jump instruction goes to: a
   `call [rip+slot]` / `jmp [rip+slot]` through an import slot (IAT entry, GOT entry), or a direct call of
-  an import thunk (ELF PLT entry, PE `jmp [rip+IAT]` thunk). A direct *jump* to a thunk is an ordinary
-  tail call of the thunk function, whose `thunk_import()` names the import. `import_sites()` lists all.
+  an import thunk (ELF PLT entry, PE `jmp [rip+IAT]` thunk). For PE32, a full-width register load
+  from an IAT slot can also name a register call. A final-graph pass requires agreement on the
+  slot from every predecessor; alternate entries contribute unknown values, and overlapping
+  or incomplete graphs do not supply a proof. A call clears the facts unless its import target
+  is proven and `Options::win32_import_preserves_nonvolatile` supplies an explicit preservation
+  fact. Even then only EBX, EBP, ESI and EDI survive. This neither makes the machine target
+  direct nor changes noreturn discovery. A direct *jump* to a thunk is an ordinary tail call of
+  the thunk function, whose `thunk_import()` names the import. `import_sites()` lists all.
   `function_at(va)` and `import_at(site)` look the address up in a `KeyIndex` (the sorted keys in a
   dense array, and per 4 KiB page of keys the index of its first one): one table read and a search
   among a page's few keys, instead of a binary search over every function record (the stages ask
@@ -182,7 +194,11 @@ vector registers, `lea r11, [rsp+d]` … `mov rsp, r11`: the *scratch* register 
 within one block only (unknown at every block start; a write of it or a call after the `lea` in
 the block is recorded as a clobber). Any other write of `rsp` (`and rsp, -16`,
 `sub rsp, rax` after a stack probe, `pop rsp`, 32-bit forms, `xchg`) makes the depth unknown; any other
-write of `rbp` the frame register unknown. A call does not change the depth (premise P4). Nothing is
+write of `rbp` the frame register unknown. A long-mode call leaves the depth unchanged.
+For IA-32 the normal stack word is four bytes. A call to the next instruction grows the stack
+by four. An ordinary IA-32 call makes the depth unknown until a later instruction establishes it
+again, for example by restoring ESP from EBP. Callee summaries can prove cleanup later during
+lifting and analysis. Nothing is
 decoded again: the analysis reads the recorded effects.
 
 **Analysis.** A forward analysis over the function's final blocks with the state *(depth of rsp, depth of
@@ -216,7 +232,7 @@ depth that disagrees with it becomes unknown.
 
 Where a depth is unknown, nothing below applies and discovery does what it does without depths.
 
-**Rule D1, indirect tail calls.** An unresolved indirect jump is `TailCall { target: None }` when (a) the
+**Rule D1, indirect tail calls.** In long mode, an unresolved indirect jump is `TailCall { target: None }` when (a) the
 depth at the jump is known and 0, and (b) the jump prover saw a target that has the shape of a code
 pointer and of nothing a switch is made of: the value a register other than `rsp` had at the start of
 the chain; eight bytes loaded from a constant address (a writable global, an import slot); eight bytes
@@ -415,14 +431,20 @@ value is known not to be negative); a low-bit `and` and a zero extension are bou
 twice is the same value while no store could have changed it; a store to a frame slot at a constant
 offset from the stack pointer does not change memory addressed without the stack pointer and vice
 versa (**premise P6, used without an escape check**); a call clobbers the caller-saved registers
-(premise P1) and all memory knowledge.
+(premise P1) and all memory knowledge. IA-32 does not use P6 in jump proof: every modeled
+store forgets all remembered memory, and ordinary calls clobber all register facts, including
+otherwise preserved registers (an i386 PC thunk can write one). It recognizes a `call` to the
+next instruction followed immediately by a `pop` into a general register in the same block,
+without making the pushed value available across other instructions or block entries.
 
 The jump target must then have one of these forms; `T`, `B` are constants and the table bytes must be
 file-backed in a mapping that is not writable (read-only or RELRO):
 
 | Shape | Code | `EntryEncoding` |
 | --- | --- | --- |
-| absolute | `jmp [T + i*8]`, or the same through a register | `absolute(8)`; with relocations every entry must be a pointer slot (`image.pointer_slot`), without them it is the raw 8 bytes |
+| x86-64 absolute | `jmp [T + i*8]`, or the same through a register | `absolute(8)`. Images with rebased pointers require a resolved pointer slot for each entry. Other images use the raw word. |
+| IA-32 absolute | `jmp [T + i*4]`, or the same through a register | `absolute(4)`, only when the table and bound are proven |
+| ELF32 PIC offsets | `mov r, [T + i*4]; add r, B; jmp r` | `relative(4, B)`, only when the table and bound are proven and every signed sum fits the IA-32 address space |
 | offsets (gcc/clang PIC, mingw) | `lea r,[rip+T]; movsxd x,[r+i*4]; add x,r; jmp x` | `relative(4, T)` |
 | image-relative (MSVC) | `lea r,[rip+ImageBase]; mov e,[r+i*4+rva]; add x,r; jmp x` | `{4, unsigned, base: ImageBase}` |
 | two-level | index `i = zext(byte_or_word [T2 + j])`, bound on `j`, no check on `i` | of the second table; targets are flattened, one per `j`; `load_va` is the instruction reading `T2` |
@@ -435,6 +457,20 @@ non-writable, and decodes to a *plausible target*: executable, not in a data ran
 `Strong` function, not inside an instruction this function already decoded, and its first instruction
 decodes. One implausible entry under a guard refutes the reading of the code: nothing is claimed.
 `load_va` is the instruction that reads the entry; the selector is its index operand.
+
+For IA-32 the entry load and its explicit scaled index must be in the dispatch block so the
+lifter can capture the selector. ELF32 PIC offsets must be in a single file-backed, read-only
+mapping (not RELRO); images declaring text relocations or with potentially patched executable
+mappings are not used for this proof. Entries covered by known loader patches are rejected.
+The graph encoding adds the signed offset at 64 bits, so a target that needs IA-32 wraparound
+is not represented as a switch. There is no IA-32 heuristic scan past plausible entries.
+
+The Clang i386 Lua `correctgraylist` loop (`jmp ecx` at `0x22def` in the validation build) is
+still unresolved. It reloads its PIC base from `[ebp-0x10]` after opaque pointer stores. A
+proof would need to establish the identity and non-escape of that frame slot and that the
+intervening stores cannot alter it on any incoming path. The guard alone does not prove the
+base. GCC i386 Lua's `luaV_execute` computed dispatch (`0x2f658`) is separate: the selector
+mask `127` does not establish the extent of the source label table.
 
 **Several ways into the dispatch block.** When the chain starts at a block with 2 to 4 predecessors and
 the proof is not a bounded table, the jump is proven once per predecessor, on that predecessor's chain

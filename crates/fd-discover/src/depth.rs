@@ -3,7 +3,8 @@
 //!
 //! The facts come from the instructions that move the stack pointer or set the frame register
 //! ([`StackOp`], recorded while the function was decoded, so the analysis decodes nothing). A
-//! call leaves the depth as it was (premise P4). Where paths with different depths meet, or an
+//! long-mode call leaves the depth as it was (premise P4); an IA-32 call may perform callee
+//! cleanup, so its stack effect is unknown here. Where paths with different depths meet, or an
 //! instruction sets the stack pointer in a way that is not followed, the depth is unknown; a
 //! frame register set from the stack pointer brings it back (`mov rsp, rbp`, `leave`).
 //!
@@ -45,10 +46,10 @@ impl State {
             // Frame register = stack pointer + n: it lies n bytes higher, at a smaller depth.
             StackOp::SetFrame(n) => self.fp = shrink(self.sp, n),
             StackOp::FromFrame(n) => self.sp = shrink(self.fp, n),
-            StackOp::Leave => (self.sp, self.fp) = (shrink(self.fp, 8), UNKNOWN),
-            StackOp::Enter(n) => {
-                let pushed = grow(self.sp, 8);
-                (self.sp, self.fp) = (grow(pushed, n), pushed);
+            StackOp::Leave(n) => (self.sp, self.fp) = (shrink(self.fp, n), UNKNOWN),
+            StackOp::Enter { pushed, allocated } => {
+                let frame = grow(self.sp, i32::from(pushed));
+                (self.sp, self.fp) = (grow(frame, i32::from(allocated)), frame);
             }
             StackOp::ClobberFrame => self.fp = UNKNOWN,
             StackOp::SetScratch(n) => self.scratch = shrink(self.sp, n),
@@ -57,6 +58,7 @@ impl State {
             // An unfollowed write of the stack pointer may be an exchange with the scratch
             // register too.
             StackOp::Lost => (self.sp, self.scratch) = (UNKNOWN, UNKNOWN),
+            StackOp::LostFrame => (self.sp, self.fp, self.scratch) = (UNKNOWN, UNKNOWN, UNKNOWN),
             // The tables fill in what the code does not say; where both say something they
             // must agree.
             StackOp::Anchor(n) if self.sp == UNKNOWN => self.sp = n,
@@ -191,7 +193,7 @@ mod tests {
     #[test]
     fn frame_pointer_restores_a_lost_depth() {
         // push rbp; mov rbp, rsp; and rsp, -32 (lost) | leave
-        let ops = [(0, Grow(8)), (1, SetFrame(0)), (4, Lost), (10, Leave)];
+        let ops = [(0, Grow(8)), (1, SetFrame(0)), (4, Lost), (10, Leave(8))];
         assert_eq!(depths(&[(0, 10), (10, 12)], &[(0, 1)], &ops), (vec![UNKNOWN, 0], false));
         // push rbp; sub rsp, 0x100; lea rbp, [rsp+0x80] | lea rsp, [rbp+0x80]; pop rbp
         let ops =
@@ -253,7 +255,7 @@ mod tests {
         let (at_end, _) = depths(&[(0, 10), (10, 20), (20, 30)], &[(0, 1), (1, 1)], &ops);
         assert_eq!(at_end, vec![0, UNKNOWN, UNKNOWN]);
         // enter 0x20, 0 | leave
-        let ops = [(0, Enter(0x20)), (10, Leave)];
+        let ops = [(0, Enter { pushed: 8, allocated: 0x20 }), (10, Leave(8))];
         assert_eq!(depths(&[(0, 10), (10, 12)], &[(0, 1)], &ops), (vec![0x28, 0], false));
     }
 }

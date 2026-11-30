@@ -1,6 +1,6 @@
 # Architecture
 
-fast-decomp is a static decompiler for x86-64 PE and ELF programs, written in Rust. It is built
+fast-decomp is a static decompiler for x86 and x86-64 PE and ELF programs, written in Rust. It is built
 to decompile **whole programs the size of a game** (tens to hundreds of MB of code, 10^5 to 10^6
 functions) in seconds to minutes, so that people and agents can read them and write mods. Two
 properties decide every trade-off, in this order:
@@ -45,7 +45,7 @@ What it does differently, because it was where the time went:
 | IR verifier on every pass in production | Verifier in tests, debug builds, `--verify` and `selfcheck`; a release run trusts tested passes, except the region tree, which is checked on every function before it is printed (about 1 % of the run), with a fallback |
 | A run-time guard block around every floating-point instruction and division | Documented *premises* (below) and trap semantics inside the IR operations |
 | Six flag writes per arithmetic instruction | Flags written only when a later instruction may read them (liveness from the decoder's flag sets) |
-| Mach-O arm64, PE and ELF x86-64 | PE and ELF x86-64; AArch64 is loaded but not decompiled |
+| Mach-O arm64, PE and ELF x86-64 | PE and ELF x86 and x86-64; AArch64 is loaded but not decompiled |
 
 ## Workspace
 
@@ -63,7 +63,7 @@ crates/
   fd-classes    C++ class model: hierarchy (RTTI or inferred), vtables, method ownership, structors
   fd-project    the project directory: user names, types (C with offsets) and comments as assertions
   fd-discover   function discovery, CFG recovery, jump tables, noreturn, call graph  ->  Program
-  fd-x86        x86-64 register model, ABIs (SysV, Win64), lifter: FuncGraph -> IR (register form)
+  fd-x86        x86 and x86-64 register models, System V and Windows ABIs, lifter: FuncGraph -> IR
   fd-opt        SSA construction, simplification passes, CFG rewrites before structuring
   fd-analysis   stack frame, calls and summaries, types
   fd-structure  CFG -> region tree (loops, ifs, switches, labels)
@@ -138,11 +138,12 @@ One IR, used in two forms. The same data structure serves both; a flag says whic
 - **Values.** An SSA value is the result of an instruction. Constants are instructions with an inline
   64-bit immediate (wider constants live in a side pool).
 - **Register form** (lifter output): machine registers are accessed with `GetReg` / `SetReg` on
-  *root* registers described by the ISA's `RegDesc` table (x86: 16 GPRs of 64 bits, each flag as a
+  *root* registers described by the ISA's `RegDesc` table (x86-64: 16 GPRs of 64 bits, each flag as a
   1-bit register, 16 XMM roots of 128 bits and their upper YMM halves as separate 128-bit roots, MXCSR,
   FS/GS base, x87 state as coarse roots). Sub-register semantics (EAX zero-extends, AL preserves) are
-  expanded by the lifter into extract/insert on the root. Instruction order inside a block is the
-  effect order.
+  expanded by the lifter into extract/insert on the root. In IA-32 the eight GPR roots and the
+  segment bases are 32 bits, and the active XMM and YMM registers are numbered 0 through 7.
+  Instruction order inside a block is the effect order.
 - **SSA form** (after `fd-opt`): no `GetReg`/`SetReg` remain. Blocks take parameters, branches pass
   arguments (no phi nodes). Function inputs are `EntryReg(reg)` values. A call takes the SSA values of
   the ABI's candidate argument registers and the stack pointer as its *snapshot*, and defines one
@@ -174,7 +175,8 @@ One IR, used in two forms. The same data structure serves both; a flag says whic
   it is the basis of validity checks V1 and V3.
 - **`AbiDesc`.** Plain data describing a calling convention over `RegDesc` ids: argument registers by
   class, result registers, callee-saved set, stack pointer, shadow space and red zone, registers
-  clobbered by an unknown call. `fd-x86` provides the SysV and Win64 instances.
+  clobbered by an unknown call. `fd-x86` provides System V and Windows instances for both modes.
+  Stack alignment, return-address size, and stack argument granularity are independent properties.
 
 The normative description is [internals/IR.md](internals/IR.md) (and [internals/CORE.md](internals/CORE.md) for `FuncGraph`); where this overview
 and those pages differ, they win. Notable refinements made there: site-carrying instructions keep
@@ -185,10 +187,11 @@ ends.
 
 ### fd-image
 
-Parses PE (x86-64), ELF (x86-64) and Mach-O (arm64, including fat files) into one `Image`:
-memory-mapped bytes, mappings (VA range → file range, permissions, zero-fill tail), sections, symbols,
-imports (with the address of their slot *and* of their callable stub when the format defines one: ELF
-PLT entry, Mach-O stub; PE `jmp [rip+IAT]` thunks are found by discovery through `import_by_slot`), exports, relocations that matter (relative relocs for pointer tables, GOT), function-start and
+Parses i386 PE32 and ELF32, x86-64 PE32+ and ELF64, and arm64 Mach-O (including fat files)
+into one `Image`. It holds memory-mapped bytes, mappings (VA range → file range, permissions,
+zero-fill tail), sections, symbols, imports, exports, and relocations for pointer tables and the GOT.
+Imports record their slot and any format-defined callable stub (ELF PLT entry or Mach-O stub).
+Discovery identifies PE thunks that jump through an IAT slot. The image also records function-start and
 function-range hints (PE `.pdata` + unwind info, ELF `.eh_frame` FDEs and symbols, Mach-O
 `LC_FUNCTION_STARTS`), entry points, debug-file pointers (PDB path/GUID, build id), TLS. Address
 translation distinguishes mapped bytes, zero-fill and unmapped. Malformed input never panics: loaders
@@ -224,14 +227,16 @@ including flags. Requirements carried over from open-decomp's findings:
   and flags written, memory read/written), and lifting continues;
 - the pipeline may pass a `CallResolver`, asked once per call site, that replaces the ABI's default
   read, write and clobber sets by the callee's known facts (its summary or a library prototype);
-- `call` pushes no visible return address (the call op models the transfer; RSP is unchanged after it
-  under premise P4); `ret` is `Return`; a jump to another function is `TailCall`, including
-  conditional ones;
+- The `Call` abstraction omits its transient return-address push. After an IA-32 call, the
+  stack pointer reflects the callee's proven cleanup or a call result when cleanup is unknown.
+  `ret` advances the stack pointer by the return-address width and any immediate, then emits
+  `Return`. A jump to another function is `TailCall`, including conditional ones;
 - flags are only materialised when live (backward flag liveness over the function from iced's
   RFLAGS read/written sets), and compare-and-branch patterns lift to a direct comparison;
 - the integer, BMI, string, SSE to SSE4.2, AVX/AVX2 and FMA families are lifted exactly
-  ([internals/X86.md](internals/X86.md) has the table); x87, MMX and AVX-512 are bounded
-  unknowns.
+  ([internals/X86.md](internals/X86.md) has the table). IA-32 also lifts `WAIT` (including
+  deferred x87 faults), `FNSTCW m16`, and `FNSTSW AX`. x87 arithmetic, MMX and AVX-512 are
+  bounded unknowns.
 
 ### fd-opt
 
@@ -330,11 +335,13 @@ reported by the CLI; a function whose code visibly violates one (e.g. writes MXC
 
 - **P1 ABI conformance.** A callee the summaries cannot describe when it is *called* (an indirect
   callee, an import without a prototype, or a direct callee in the caller's own call-graph component,
-  whose summary is computed alongside the caller's) preserves the callee-saved registers of the
-  platform ABI and returns with the stack pointer where the ABI says; after such a call the registers
+  whose summary is computed alongside the caller's) preserves the platform ABI's callee-saved
+  registers and follows the ABI's stack rule where one is known. After such a call the registers
   the ABI lets it clobber, other than its result registers, hold no meaningful value (the code does not
-  depend on them), and it reads no register other than the ABI's argument registers (and `al` at System
-  V variadic calls). Code reached by a transfer that is *not* a call and has no summary (the
+  depend on them), and it reads only the ABI's argument candidates (also `al` at AMD64 System V
+  variadic calls). The Windows x86 candidates include ECX and EDX to cover register-argument
+  conventions. Proven IA-32 stack effects override the default, and unknown cleanup produces an
+  unknown ESP. Code reached by a transfer other than a call and without a summary (the
   continuation of an unresolved jump, a tail-call target whose summary is not known or that is not a
   function entry) may read any register its snapshot lists, but likewise preserves the callee-saved
   registers. No code reads a status flag it did not set. A direct callee's summary is the ABI default
@@ -348,12 +355,14 @@ reported by the CLI; a function whose code visibly violates one (e.g. writes MXC
   premise and P8(b), as a callee without a summary does.
 - **P2 Default FP environment.** MXCSR (and FPCR on AArch64) hold the ABI default at entry: round to
   nearest, exceptions masked, no DAZ/FTZ.
-- **P3 Direction flag clear** at function entry and at calls, as both x86-64 ABIs require. It takes
+- **P3 Direction flag clear** at function entry and at calls, as the supported x86 ABIs require. It takes
   effect through `AbiDesc::entry_values` (the flag's entry value is the constant 0, read by SSA
   construction; a function that executes `std` still sees the real value), and the equivalence check
   gives both sides that entry value.
 - **P4 Calls return.** A call that is not proven `noreturn` returns to the next instruction with the
-  caller's frame intact; the return address slot is not read or written by the function body.
+  caller's frame intact, subject to the indicated argument cleanup. A regular function body does
+  not read or write the return address slot. The lifter models `call` to the next instruction as
+  an actual push and models verified IA-32 PC thunks using the call's return address.
 - **P5 Static code.** Code is not self-modifying; bytes in read-only mappings do not change. The
   simplifier folds loads from such memory through a `ConstMemory` hook the pipeline supplies (never
   from writable data, import slots or unknown relocated slots), and the equivalence check gives both
@@ -380,14 +389,16 @@ reported by the CLI; a function whose code visibly violates one (e.g. writes MXC
 
 - **V1 Lifter against the CPU.** On an x86-64 host, `fd-testkit` executes single instructions
   natively on random states and compares registers, flags (minus architecturally undefined ones)
-  and memory with the IR interpreter run on the lifted instruction. Every lifted operand form the
-  test host can execute is covered; the host-dependent instructions (`cpuid`, `rdtsc`, ...) are
+  and memory with the IR interpreter run on the lifted instruction. The long-mode sweep covers
+  every lifted operand form the test host can execute. Host-dependent instructions (`cpuid`, `rdtsc`, ...) are
   tested against expected IR, and intrinsics for their operands and results only. Memory is
   compared as the set of bytes whose value changed; `rep` instructions are compared after
   running to completion with a bounded count. Results the CPU leaves undefined are explicit
   `Undef` in the IR and skipped by the comparison (measured on the
   host: `bsf`/`bsr` with a zero source leave the whole 64-bit destination unchanged, even in the
-  32-bit form). [internals/X86.md](internals/X86.md), [internals/TESTKIT.md](internals/TESTKIT.md).
+  32-bit form). The exhaustive sweep runs in long mode. IA-32 reuses the native runner and
+  comparison in Linux compatibility mode for a bounded scalar subset and focused stack, address,
+  and control-flow cases. [internals/X86.md](internals/X86.md), [internals/TESTKIT.md](internals/TESTKIT.md).
 - **V2 Verifier.** Every test runs the IR verifier after every pass; `--verify` and `selfcheck`
   do it in the CLI.
 - **V3 Pass equivalence.** The interpreter runs the IR before and after each pass on random
@@ -396,12 +407,13 @@ reported by the CLI; a function whose code visibly violates one (e.g. writes MXC
 - **V4 Corpus.** Every corpus binary (SQLite, Lua, zlib at several optimisation levels and
   compilers, ELF and PE; OpenTTD, the Godot editor, node, zig, bun, ninja) is processed with zero
   internal errors; counters (unknown effects, unresolved jumps, gotos, likely facts) are tracked
-  in [STATUS.md](STATUS.md).
+  in [STATUS.md](STATUS.md). A separate [IA-32 source comparison](IA32-VALIDATION.md) records
+  concrete pseudocode findings from SQLite, Lua, and zlib.
 - **The region tree** is checked on every function of every run (not only under `--verify`): a
   tree that does not represent the function's control flow is never printed
   ([internals/PIPELINE.md](internals/PIPELINE.md), "The tree check").
 - **The routine check.** `scripts/selfcheck_all.sh` runs every checker on *every* function of
-  every x86-64 corpus binary (about 15 minutes on 6 cores); it is run after each merged change.
+  every x86 and x86-64 corpus binary (about 15 minutes on 6 cores); it is run after each merged change.
   Samples are not enough: eight failing functions in 242,000 once went unseen for several changes
   because 20,000-function samples missed them.
 

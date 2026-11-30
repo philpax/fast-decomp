@@ -277,7 +277,7 @@ fn mutated_text_never_panics_any_layer() {
 /// Builds a random straight-line register-form function: candidate instructions with random op,
 /// kind, lane, type, operands and aux are kept exactly when `check_inst` accepts them.
 fn random_program(rng: &mut Rng) -> Function {
-    const WIDTHS: [u32; 16] = [1, 7, 8, 16, 24, 32, 33, 48, 64, 65, 96, 128, 200, 256, 384, 512];
+    const WIDTHS: [u32; 18] = [1, 7, 8, 16, 17, 24, 32, 33, 48, 64, 65, 80, 96, 128, 200, 256, 384, 512];
     const LANES: [u32; 6] = [8, 16, 32, 64, 128, 256];
     let pure: Vec<Op> =
         Op::ALL.iter().copied().filter(|op| op.is_pure() && matches!(op.shape(), Shape::Fixed(_))).collect();
@@ -347,6 +347,22 @@ fn random_program(rng: &mut Rng) -> Function {
                     .collect();
                 let index = func.new_shuffle_table(&table);
                 InstData::binary(op, sub, ty, a, b_, index)
+            }
+            (Op::X87StoreM32 | Op::X87MulM32 | Op::X87AddM32, _) => {
+                let pick_width = |rng: &mut Rng, width| {
+                    let candidates: Vec<_> =
+                        values.iter().copied().filter(|&v| func.ty(v).bits() == width).collect();
+                    candidates[rng.below(candidates.len())]
+                };
+                let (ty, b, c) = if op == Op::X87StoreM32 { (Ty::I64, 16, 1) } else { (Ty::I128, 32, 17) };
+                InstData::ternary(
+                    op,
+                    Sub::NONE,
+                    ty,
+                    pick_width(rng, 80),
+                    pick_width(rng, b),
+                    pick_width(rng, c),
+                )
             }
             (_, 1) => InstData::unary(op, sub, ty, a, aux),
             (_, 2) => InstData::binary(op, sub, ty, a, b_, aux),

@@ -64,9 +64,7 @@ pub(crate) trait Cursor {
     /// decodes to but code has too is not suspicious (x86: `00 02`, `add [rdx], al`).
     fn suspicious(&self, relaxed: bool) -> bool;
     /// What the instruction just decoded does to the stack pointer, the frame register and the
-    /// epilogue's scratch register; `None` when it changes none of them. Calls are `None`
-    /// (premise P4: a call returns with the stack pointer where it was) unless they clobber the
-    /// scratch register set earlier in the straight-line decode since the last `seek`.
+    /// epilogue's scratch register; `None` when the analysis treats them as unchanged.
     fn stack_op(&mut self) -> Option<StackOp>;
     /// The constant the first (`index` 0) or second (1) integer argument register of the
     /// image's convention for imports holds at the call or jump just decoded, when the
@@ -96,11 +94,10 @@ pub(crate) enum StackOp {
     SetFrame(i32),
     /// Stack pointer := frame register + `n`.
     FromFrame(i32),
-    /// Stack pointer := frame register, then pop the 8-byte frame register (`leave`).
-    Leave,
-    /// Push the 8-byte frame register, frame register := stack pointer, stack pointer moves
-    /// down by `n` (`enter n, 0`).
-    Enter(i32),
+    /// Stack pointer := frame register, then pop `n` bytes into the frame register (`leave`).
+    Leave(i32),
+    /// Push the frame register, frame register := stack pointer, then allocate (`enter n, 0`).
+    Enter { pushed: u16, allocated: u16 },
     /// The frame register gets a value the analysis does not follow.
     ClobberFrame,
     /// Scratch register := stack pointer + `n` (x86: `lea r11, [rsp+n]`, which MSVC's epilogue
@@ -113,6 +110,8 @@ pub(crate) enum StackOp {
     ClobberScratch,
     /// The stack pointer gets a value the analysis does not follow.
     Lost,
+    /// Neither the stack pointer nor the frame register can be followed.
+    LostFrame,
     /// Not an instruction: the unwind tables say that the stack has grown by `n` bytes when
     /// the instruction at this address runs (an *anchor*, placed before that instruction's own
     /// effect).
@@ -233,8 +232,8 @@ pub(crate) trait Isa {
     fn is_function_fill(before: u8) -> bool;
 
     /// Whether `bytes`, which [`Isa::padding_len`] counts as padding, is the no-op a hot-patchable
-    /// function starts with (MSVC `/hotpatch`: x86-64 `66 90`, so that the first instruction is
-    /// at least two bytes long). Padding only where it does not follow function fill.
+    /// function starts with (MSVC `/hotpatch`: x86-64 `66 90` or IA-32 `mov edi, edi`).
+    /// Padding only where it does not follow function fill.
     fn is_hotpatch_nop(bytes: &[u8]) -> bool;
 
     /// Calls `found(thunk offset, slot address)` for every position in `from..to` of `bytes`

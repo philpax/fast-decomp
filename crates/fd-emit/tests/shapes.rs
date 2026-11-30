@@ -658,15 +658,7 @@ fn facts_and_names() {
         structs: &structs,
         notes: &["a note"],
         size: Some(42),
-        variadic: false,
-        comments: &[],
-        frame_names: &[],
-        enums: &[],
-        enum_inputs: &[],
-        enum_fields: &[],
-        private_frame: &[],
-        class_structs: &[],
-        class_joins: &[],
+        ..Facts::default()
     };
     let text = support::emit_with(WITH_FACTS, &facts, &TestNames, EmitOptions::default());
     assert_eq!(
@@ -1137,7 +1129,7 @@ fn variadic_narrow_unset_and_prepared_stores() {
         position: 1,
         loc: ParamLoc::Reg(fd_ir::test_isa::R3),
         noarg: false,
-        slot: None,
+        stack_load: None,
     }];
     let (call, value, store) = (Inst::from_u32(11), Inst::from_u32(6), Inst::from_u32(9));
     let stores = [store];
@@ -1203,8 +1195,13 @@ fn stack_argument_as_the_slot_variable() {
            return [r0=v8, sp=v10]
          }";
     let unset = [
-        fd_emit::UnsetArg { position: 1, loc: ParamLoc::Stack(8), noarg: false, slot: Some((-16, 8)) },
-        fd_emit::UnsetArg { position: 1, loc: ParamLoc::Stack(16), noarg: true, slot: None },
+        fd_emit::UnsetArg {
+            position: 1,
+            loc: ParamLoc::Stack(8),
+            noarg: false,
+            stack_load: Some(fd_emit::StackArgLoad::Frame { offset: -16, size: 8 }),
+        },
+        fd_emit::UnsetArg { position: 1, loc: ParamLoc::Stack(16), noarg: true, stack_load: None },
     ];
     let calls = [CallFact {
         call: Inst::from_u32(12),
@@ -1528,7 +1525,7 @@ fn virtual_calls_print_through_the_class_or_generically() {
         removable_stores: &[],
         narrow: &[],
         narrow_likely: &[],
-        vcall: Some(fd_emit::VcallFact { slot, resolved, table: Some(7) }),
+        vcall: Some(fd_emit::VcallFact::RegisterReceiver { slot, resolved, table: Some(7) }),
         this_cast: None,
     };
     let vptrs = [fd_emit::VptrFact { offset: 0, member: "vt", table: 7, slots: 4 }];
@@ -1564,7 +1561,8 @@ fn virtual_calls_print_through_the_class_or_generically() {
     assert!(text.contains("VCALL(r1, 3)(r1)"), "{text}");
     // A proven receiver: the one target, marked.
     let mut known = args;
-    known[0].vcall = Some(fd_emit::VcallFact { slot: 3, resolved: Some(Va(0x7000)), table: Some(7) });
+    known[0].vcall =
+        Some(fd_emit::VcallFact::RegisterReceiver { slot: 3, resolved: Some(Va(0x7000)), table: Some(7) });
     let resolved = Facts { calls: &known, ..facts };
     let text = support::emit_with(VIRTUAL, &resolved, &VtableNames, EmitOptions::default());
     assert!(text.contains("Rect__get(this) /* virtual call, resolved"), "{text}");
@@ -2143,4 +2141,23 @@ b3(v8:64):
     let plain = Facts { class_structs: &[], class_joins: &[], ..facts };
     let text = support::emit_with(ir, &plain, &fd_emit::NoNames, EmitOptions::default());
     assert!(text.contains("struct Circle *v1;") || text.contains("struct Rect *v1;"), "{text}");
+}
+
+#[test]
+fn ia32_return_pair_verifier_rejects_a_missing_high_word() {
+    let func = fd_ir::parse(
+        r#"func @0x1100 isa=x86 form=ssa {
+b0:
+  v0:32 = const 1
+  return [eax=v0]
+}"#,
+        &fd_x86::ISA32,
+    )
+    .unwrap();
+    let prepared = support::prepare(func);
+    let result = ResultFact { regs: fd_x86::SYSV32.int_results, ty: None, bits: 0, likely: true };
+    let facts = Facts { result: Some(result), ..Facts::default() };
+    let input = prepared.input(&fd_x86::SYSV32, &facts, &fd_emit::NoNames, EmitOptions::default());
+    let error = fd_emit::check_ast(&input, support::SEEDS).unwrap_err();
+    assert!(error.contains("return is missing edx"), "{error}");
 }

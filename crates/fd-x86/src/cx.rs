@@ -169,6 +169,10 @@ impl<'a, 'f> Lifter<'a, 'f> {
         self.ea = Inst::NONE;
     }
 
+    pub(crate) fn ptr_ty(&self) -> Ty {
+        self.b.func().isa().ptr_ty()
+    }
+
     // ---- constants and small helpers ----
 
     /// The constant `value` truncated to `ty` (at most 64 bits wide).
@@ -249,7 +253,7 @@ impl<'a, 'f> Lifter<'a, 'f> {
         }
         let root = self.get(loc.root);
         match (loc.bits, loc.lo) {
-            (64, _) => root,
+            (bits, 0) if u32::from(bits) == self.ptr_ty().bits() => root,
             (bits, 0) => {
                 let value = self.b.trunc(Ty::bits_of(u32::from(bits)), root);
                 self.low[loc.root.index() & 15] = (bits, value);
@@ -265,7 +269,7 @@ impl<'a, 'f> Lifter<'a, 'f> {
         debug_assert_eq!(self.b.ty(value).bits(), u32::from(loc.bits));
         let new = match loc.bits {
             64 => value,
-            32 => self.b.zext(Ty::I64, value),
+            32 => self.zx(self.ptr_ty(), value),
             _ => {
                 let root = self.get(loc.root);
                 self.b.insert(root, value, u32::from(loc.lo))
@@ -293,22 +297,21 @@ impl<'a, 'f> Lifter<'a, 'f> {
 
     // ---- memory ----
 
-    /// `base + index * scale + displacement` of the memory operand as a 64-bit sum, before the
-    /// truncation of 32-bit addressing and without a segment base.
+    /// Address sum in the machine pointer type, before address-size truncation and the segment base.
     fn address_sum(&mut self) -> R<Inst> {
         let ins = self.ins;
         let (base, index) = (ins.memory_base(), ins.memory_index());
         if base == Register::RIP || base == Register::EIP {
-            return Ok(self.c(Ty::I64, ins.memory_displacement64()));
+            return Ok(self.c(self.ptr_ty(), ins.memory_displacement64()));
         }
         let mut sum = None;
         if base != Register::None {
-            let loc = regs::gpr_loc(base).filter(|loc| loc.bits >= 32).ok_or(Bail)?;
+            let loc = regs::gpr_loc(base).filter(|loc| loc.bits >= 16).ok_or(Bail)?;
             sum = Some(self.get(loc.root));
         }
         if index != Register::None {
             // A vector index (gathers) or `al` (`xlat`) is not a plain address.
-            let loc = regs::gpr_loc(index).filter(|loc| loc.bits >= 32).ok_or(Bail)?;
+            let loc = regs::gpr_loc(index).filter(|loc| loc.bits >= 16).ok_or(Bail)?;
             let mut scaled = self.get(loc.root);
             let shift = ins.memory_index_scale().trailing_zeros();
             if shift != 0 {
@@ -324,21 +327,31 @@ impl<'a, 'f> Lifter<'a, 'f> {
         Ok(match sum {
             Some(sum) if displacement == 0 => sum,
             Some(sum) => {
-                let displacement = self.c(Ty::I64, displacement);
+                let displacement = self.c(self.ptr_ty(), displacement);
                 self.b.add(sum, displacement)
             }
-            None => self.c(Ty::I64, displacement),
+            None => self.c(self.ptr_ty(), displacement),
         })
     }
 
-    /// Applies 32-bit address-size truncation and the FS/GS base to an address sum.
-    fn finish_address(&mut self, mut addr: Inst) -> Inst {
+    fn address_offset(&mut self, addr: Inst) -> Inst {
         let ins = self.ins;
-        if ins.memory_base().is_gpr32() || ins.memory_index().is_gpr32() {
-            let low = self.b.trunc(Ty::I32, addr);
-            addr = self.b.zext(Ty::I64, low);
-        }
-        let base = match ins.memory_segment() {
+        let (base, index) = (ins.memory_base(), ins.memory_index());
+        let absolute = base == Register::None && index == Register::None;
+        let ty = if base.is_gpr16() || index.is_gpr16() || (absolute && ins.memory_displ_size() == 2) {
+            Ty::I16
+        } else if base.is_gpr32() || index.is_gpr32() || (absolute && ins.memory_displ_size() == 4) {
+            Ty::I32
+        } else {
+            self.ptr_ty()
+        };
+        let low = self.zx(ty, addr);
+        self.zx(self.ptr_ty(), low)
+    }
+
+    fn finish_address(&mut self, addr: Inst) -> Inst {
+        let addr = self.address_offset(addr);
+        let base = match self.ins.memory_segment() {
             Register::FS => regs::FS_BASE,
             Register::GS => regs::GS_BASE,
             _ => return addr,
@@ -358,31 +371,27 @@ impl<'a, 'f> Lifter<'a, 'f> {
 
     /// The address computation of the memory operand without its segment base (`lea`).
     pub(crate) fn ea_without_segment(&mut self) -> R<Inst> {
-        let ins = self.ins;
-        let mut addr = self.address_sum()?;
-        if ins.memory_base().is_gpr32() || ins.memory_index().is_gpr32() {
-            let low = self.b.trunc(Ty::I32, addr);
-            addr = self.b.zext(Ty::I64, low);
-        }
-        Ok(addr)
+        let addr = self.address_sum()?;
+        Ok(self.address_offset(addr))
     }
 
-    /// The effective address with `extra` (64 bits) added before address-size truncation.
+    /// The effective address with a signed displacement added before address-size truncation.
     pub(crate) fn ea_plus(&mut self, extra: Inst) -> R<Inst> {
         let sum = self.address_sum()?;
+        let extra = self.zx(self.ptr_ty(), extra);
         let sum = self.b.add(sum, extra);
         Ok(self.finish_address(sum))
     }
 
     /// The address `xlat` reads: `rbx + zero-extended al`, in the instruction's address size.
     pub(crate) fn xlat_address(&mut self) -> R<Inst> {
-        let base = regs::gpr_loc(self.ins.memory_base()).filter(|loc| loc.bits >= 32).ok_or(Bail)?;
+        let base = regs::gpr_loc(self.ins.memory_base()).filter(|loc| loc.bits >= 16).ok_or(Bail)?;
         if self.ins.memory_index() != Register::AL {
             return Err(Bail);
         }
         let table = self.get(base.root);
         let al = self.read_gpr(Register::AL)?;
-        let index = self.b.zext(Ty::I64, al);
+        let index = self.b.zext(self.ptr_ty(), al);
         let sum = self.b.add(table, index);
         Ok(self.finish_address(sum))
     }
@@ -692,6 +701,11 @@ impl<'a, 'f> Lifter<'a, 'f> {
             mem = if state_mem == MemEffect::None { mem } else { state_mem };
         }
 
+        if self.ptr_ty() == Ty::I32 {
+            let isa = self.b.func().isa();
+            reads = reads.iter().filter(|&r| isa.reg(r).is_some()).collect();
+            writes = writes.iter().filter(|&r| isa.reg(r).is_some()).collect();
+        }
         self.scratch.regs.clear();
         self.scratch.regs.extend(reads.iter());
         let regs = core::mem::take(&mut self.scratch.regs);
@@ -752,6 +766,10 @@ fn special_state(ins: &Instruction) -> (UnknownReason, RegSet, RegSet, MemEffect
     let vectors = XMM_ALL.union(YMM_HI_ALL).union(RegSet::from_regs(&[MXCSR, AVX512]));
     match ins.mnemonic() {
         M::Syscall | M::Sysenter | M::Int | M::Int1 | M::Into => {
+            if ins.code_size() == iced_x86::CodeSize::Code32 {
+                let regs = RegSet::from_regs(&ALL_GPRS[..8]);
+                return (UnknownReason::Syscall, regs, regs, MemEffect::ReadWrite);
+            }
             // Linux passes rdi rsi rdx r10 r8 r9, Windows r10 rdx r8 r9 and the stack.
             let reads = RegSet::from_regs(&[RAX, RDI, RSI, RDX, R10, R8, R9, RSP]);
             let writes = RegSet::from_regs(&[RAX, RCX, R11]);

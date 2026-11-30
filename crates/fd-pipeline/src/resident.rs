@@ -21,7 +21,7 @@ use fd_analysis::types::Tag;
 use fd_discover::FuncId;
 use fd_project::ctype::RecordId;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use fd_core::Va;
 
@@ -177,7 +177,7 @@ impl Resident {
             })
             .collect();
         // One per pool thread, and the caller's.
-        let workers = (0..session.threads().max(1) + 1).map(|_| Mutex::new(Worker::new())).collect();
+        let workers = (0..session.threads().max(1) + 1).map(|_| Mutex::new(session.new_worker())).collect();
         let mut resident = Resident {
             session,
             kept,
@@ -366,6 +366,18 @@ impl Resident {
             .collect()
     }
 
+    fn declared_conventions(&self) -> BTreeMap<FuncId, fd_project::ctype::CallingConvention> {
+        if self.session.image().abi() != fd_image::Abi::Win32 {
+            return BTreeMap::new();
+        }
+        self.session
+            .project()
+            .into_iter()
+            .flat_map(|bound| bound.funcs())
+            .filter_map(|(id, user)| crate::conventions::declared(user).map(|convention| (id, convention)))
+            .collect()
+    }
+
     /// Shows `project` (or none) from now on: rebinds it, recomputes what depends on what
     /// changed (the names, the class types, the anchors and the project pass), and marks the
     /// texts that may have changed (`changes_since` confirms them).
@@ -387,6 +399,7 @@ impl Resident {
             project.as_ref().map_or(0, |p| invalidate::store_fingerprint(&p.types, &fingerprints));
         let has_records = project.as_ref().is_some_and(|p| !p.types.records.is_empty());
         let types = diff.types || old_store != store_key || had_records != has_records;
+        let old_conventions = types.then(|| self.declared_conventions());
         self.session.rebind_project(project, unverified, diff.names, types);
         self.fingerprints = fingerprints;
         self.store_key = store_key;
@@ -412,6 +425,13 @@ impl Resident {
                 all.entry(id).or_default().1 = k;
             }
             dirty.extend(all.into_iter().filter(|(_, (a, b))| a != b).map(|(id, _)| id));
+        }
+        if let Some(old) = old_conventions {
+            let new = self.declared_conventions();
+            // A declaration can change a call's comment even when its name and arguments are unchanged.
+            for id in old.keys().chain(new.keys()).filter(|id| old.get(id) != new.get(id)) {
+                dirty.extend(program.callers(*id).iter().map(|edge| edge.function()));
+            }
         }
         if diff.names {
             update.recomputed.push("names");

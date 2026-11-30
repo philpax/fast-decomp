@@ -632,7 +632,7 @@ impl Lower<'_, '_> {
                 }
             }
             for node in self.ast.stmts.iter() {
-                if let Stmt::Store { addr, value } = node.stmt
+                if let Stmt::Store { addr, value } | Stmt::StoreCheckedIf { addr, value, .. } = node.stmt
                     && let Expr::FrameAddr(offset) = self.ast.expr(addr)
                     && let Some(size) = self.ast.ty(value).bytes()
                 {
@@ -670,7 +670,29 @@ impl Lower<'_, '_> {
                 }
             }
         }
+        if self.func.isa().ptr_bits == 32 && !frame.is_empty() {
+            // A call given the address of one local may access adjacent bytes. Do not turn a
+            // contiguous run of directly accessed bytes there into unrelated C variables.
+            let addressed = &mut self.t.addressed_locals;
+            addressed.clear();
+            for effect in self.ast.effects.iter() {
+                if !matches!(effect.kind, crate::ast::EffectKind::Call | crate::ast::EffectKind::TailCall) {
+                    continue;
+                }
+                let args = self.ast.effect_args(effect);
+                for &index in self.ast.effect_shown(effect) {
+                    if let Expr::FrameAddr(offset) = self.ast.expr(args[index as usize].value)
+                        && offset < 0
+                    {
+                        addressed.push(offset);
+                    }
+                }
+            }
+            addressed.sort_unstable();
+            coalesce_addressed_locals(&mut self.ast.frame, addressed, self.facts.private_frame);
+        }
         // Addresses that fall into no accessed object get an object of their own.
+        let frame = &mut self.ast.frame;
         let accessed = frame.len();
         for item in uses.iter().filter(|item| item.size == 0) {
             let index = frame[..accessed].partition_point(|object| object.offset <= item.offset);
@@ -719,6 +741,52 @@ impl Lower<'_, '_> {
             frame[index].size = (end - offset).clamp(1, 1 << 20) as u32;
         }
     }
+}
+
+/// Share storage only within the contiguous, directly accessed local bytes above a passed
+/// address, stopping at a gap, a private slot or the entry stack pointer. This preserves relative
+/// offsets; it does not establish how many bytes the callee reads or writes.
+fn coalesce_addressed_locals(frame: &mut Vec<FrameObject>, addressed: &[i64], private: &[(i64, u32)]) {
+    if addressed.is_empty() {
+        return;
+    }
+    let mut len = 0;
+    let mut limit = i64::MIN;
+    for index in 0..frame.len() {
+        let object = frame[index];
+        if object.offset >= 0 {
+            frame.copy_within(index.., len);
+            len += frame.len() - index;
+            break;
+        }
+        let end = object.offset + i64::from(object.size);
+        if len != 0 && end <= limit {
+            let last = &mut frame[len - 1];
+            if last.offset + i64::from(last.size) == object.offset {
+                last.size += object.size;
+                last.scalar = false;
+                continue;
+            }
+        }
+        limit = i64::MIN;
+        let at = addressed.partition_point(|&offset| offset < object.offset);
+        if addressed.get(at).is_some_and(|&offset| offset < end) {
+            let cut = private.partition_point(|&(offset, _)| offset <= object.offset);
+            let inside_private = cut.checked_sub(1).is_some_and(|i| {
+                let (offset, size) = private[i];
+                object.offset < offset + i64::from(size)
+            });
+            if !inside_private {
+                limit = private.get(cut).map_or(0, |&(offset, _)| offset.min(0));
+                if end > limit {
+                    limit = i64::MIN;
+                }
+            }
+        }
+        frame[len] = object;
+        len += 1;
+    }
+    frame.truncate(len);
 }
 
 /// Whether evaluating `expr` has no effect: no call, nothing that can trap (bounded depth; deeper

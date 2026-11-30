@@ -384,7 +384,7 @@ fast-decomp decompile {bin} --function {new_name}
 fast-decomp project check {bin}
 fast-decomp project status {bin}
 ",
-        if fd_pipeline::abi_of(session.image()) == fd_pipeline::fd_project::ctype::Abi::Win64 { 4 } else { 8 },
+        fd_pipeline::abi_of(session.image()).long_bits() / 8,
         field_a.0,
         field_b.0,
         field_b.0 + 8,

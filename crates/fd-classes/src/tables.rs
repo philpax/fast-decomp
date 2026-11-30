@@ -55,6 +55,9 @@ pub fn add_code_evidence(
     vtables: &mut Vtables,
 ) -> CodeStats {
     let mut stats = CodeStats::default();
+    if image.arch() != fd_image::Arch::X86_64 {
+        return stats;
+    }
     let candidates = vtables.candidate_words(view);
     stats.candidates = candidates.len() as u64;
     if candidates.is_empty() {

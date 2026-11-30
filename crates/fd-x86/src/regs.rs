@@ -57,6 +57,29 @@ pub const NUM_REGS: usize = 70;
 /// The x86-64 instruction set as the IR sees it.
 pub static ISA: IsaDesc = IsaDesc { name: "x86-64", ptr_bits: 64, regs: REGS, intrinsics: INTRINSICS };
 
+/// IA-32 shares register indices with long mode. Empty names reserve inactive indices.
+const REGS32: [RegDesc; NUM_REGS] = {
+    let mut regs = [RegDesc::new("", 1, RegClass::Other); NUM_REGS];
+    let names = ["eax", "ecx", "edx", "ebx", "esp", "ebp", "esi", "edi"];
+    let mut i = 0;
+    while i < NUM_REGS {
+        if i < names.len() {
+            regs[i] = RegDesc::new(names[i], 32, RegClass::Gpr);
+        } else if i == FS_BASE.index() || i == GS_BASE.index() {
+            regs[i] = RegDesc::new(REGS[i].name, 32, RegClass::Segment);
+        } else if !((i >= 8 && i < 16)
+            || (i >= XMM8.index() && i <= XMM15.index())
+            || (i >= YMM8H.index() && i <= YMM15H.index()))
+        {
+            regs[i] = REGS[i];
+        }
+        i += 1;
+    }
+    regs
+};
+
+pub static ISA32: IsaDesc = IsaDesc { name: "x86", ptr_bits: 32, regs: &REGS32, intrinsics: INTRINSICS };
+
 /// The root of general-purpose register number `n` (hardware encoding, 0..16).
 #[inline]
 pub const fn gpr(n: u32) -> RegId {
@@ -97,11 +120,15 @@ const fn range_set(first: RegId, count: u16) -> RegSet {
     RegSet::from_regs(&regs)
 }
 
+pub const XMM32: RegSet = range_set(XMM0, 8);
+pub const YMM_HI32: RegSet = range_set(YMM0H, 8);
 pub const XMM_ALL: RegSet = range_set(XMM0, 16);
 pub const YMM_HI_ALL: RegSet = range_set(YMM0H, 16);
 pub const FPR_ALL: RegSet = range_set(FPR0, 8);
+/// Physical roots needed to recover an x87 stack slot: payloads, TOP/status and tags.
+pub(crate) const X87_STACK: RegSet = FPR_ALL.union(RegSet::from_regs(&[FPSW, FPTW]));
 /// The x87 state an unlifted x87 instruction may read or write.
-pub const X87_ALL: RegSet = FPR_ALL.union(RegSet::from_regs(&[FPCW, FPSW, FPTW]));
+pub const X87_ALL: RegSet = X87_STACK.union(RegSet::from_regs(&[FPCW]));
 pub const STATUS_FLAG_SET: RegSet = RegSet::from_regs(&STATUS_FLAGS);
 
 /// A general-purpose register as a slice of its root.

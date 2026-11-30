@@ -69,13 +69,14 @@ pub struct Access {
 /// Sparse byte-granular memory over the whole 64-bit address space.
 ///
 /// A byte that was never written reads as a pseudo-random byte that depends only on the seed and
-/// the address, so two runs with the same seed see the same "unknown" memory. Nothing faults;
-/// a harness that needs to know whether the machine would have faulted records the accesses and
-/// checks them against its own memory map.
+/// the address, so two runs with the same seed see the same "unknown" memory. Ordinary accesses
+/// do not fault; a harness can record them and check them against its own memory map. Only a
+/// checked store consults write permissions at execution time.
 pub struct Memory {
     seed: u64,
     pages: HashMap<u64, Box<Page>, BuildHasherDefault<PageHasher>>,
     log: Option<Vec<Access>>,
+    write_ranges: Option<Vec<Range<u64>>>,
 }
 
 /// The bytes of one page that something wrote, by aligned 8-byte word: a word nobody wrote
@@ -86,11 +87,28 @@ struct Page {
     bytes: [u8; PAGE as usize],
     /// Per word of `bytes`: it holds its background or what was written over it.
     filled: [u64; (PAGE / 8 / 64) as usize],
+    /// One bit per byte; allocated only on pages with read-only bytes.
+    read_only: Option<Box<[u64; (PAGE / 64) as usize]>>,
+}
+
+impl Page {
+    /// Materializes the background for the words touched by `offset..offset + len`.
+    fn fill(&mut self, seed: u64, number: u64, offset: usize, len: usize) {
+        let base = number.wrapping_mul(PAGE);
+        for word in offset / 8..(offset + len).div_ceil(8) {
+            let (index, bit) = (word / 64, 1u64 << (word % 64));
+            if self.filled[index] & bit == 0 {
+                self.filled[index] |= bit;
+                let addr = base.wrapping_add(word as u64 * 8);
+                self.bytes[word * 8..word * 8 + 8].copy_from_slice(&mix(seed ^ mix(addr >> 3)).to_le_bytes());
+            }
+        }
+    }
 }
 
 impl Memory {
     pub fn new(seed: u64) -> Memory {
-        Memory { seed, pages: HashMap::default(), log: None }
+        Memory { seed, pages: HashMap::default(), log: None, write_ranges: None }
     }
 
     /// Starts (`true`) or stops (`false`) recording every `read`/`write` (and so every load and
@@ -108,10 +126,18 @@ impl Memory {
         self.seed
     }
 
-    /// Forgets every write and recorded access, and sets the seed.
+    /// Sets the writable ranges for checked stores. Bytes outside the supplied ranges are
+    /// denied, as are bytes marked read-only. Without a map (after `new` or `reset`), only
+    /// bytes explicitly marked read-only are denied. Ordinary reads and writes are unchanged.
+    pub fn set_write_ranges(&mut self, ranges: impl IntoIterator<Item = Range<u64>>) {
+        self.write_ranges = Some(ranges.into_iter().collect());
+    }
+
+    /// Forgets every write, recorded access, and permission, and sets the seed.
     pub fn reset(&mut self, seed: u64) {
         self.seed = seed;
         self.pages.clear();
+        self.write_ranges = None;
         if let Some(log) = &mut self.log {
             log.clear();
         }
@@ -122,23 +148,30 @@ impl Memory {
         (mix(seed ^ mix(addr >> 3)) >> (addr % 8 * 8)) as u8
     }
 
-    /// The bytes `offset..offset + len` of page `number`, created and filled as needed (the
-    /// range lies within the page).
-    fn bytes(&mut self, number: u64, offset: usize, len: usize) -> &mut [u8] {
-        let seed = self.seed;
+    /// The page with the given byte range filled, creating it if necessary.
+    fn page(&mut self, number: u64, offset: usize, len: usize) -> &mut Page {
         let page = self.pages.entry(number).or_insert_with(|| {
-            Box::new(Page { bytes: [0; PAGE as usize], filled: [0; (PAGE / 8 / 64) as usize] })
+            Box::new(Page {
+                bytes: [0; PAGE as usize],
+                filled: [0; (PAGE / 8 / 64) as usize],
+                read_only: None,
+            })
         });
-        let base = number.wrapping_mul(PAGE);
-        for word in offset / 8..(offset + len).div_ceil(8) {
-            let (index, bit) = (word / 64, 1u64 << (word % 64));
-            if page.filled[index] & bit == 0 {
-                page.filled[index] |= bit;
-                let addr = base.wrapping_add(word as u64 * 8);
-                page.bytes[word * 8..word * 8 + 8].copy_from_slice(&mix(seed ^ mix(addr >> 3)).to_le_bytes());
-            }
+        page.fill(self.seed, number, offset, len);
+        page
+    }
+
+    /// Sets bytes that subsequent writes cannot change, until `reset`. Later calls may replace
+    /// previous values. This is memory setup, not an access by the program under test.
+    pub fn set_read_only(&mut self, addr: u64, bytes: &[u8]) {
+        for (i, &byte) in bytes.iter().enumerate() {
+            let at = addr.wrapping_add(i as u64);
+            let offset = (at % PAGE) as usize;
+            let page = self.page(at / PAGE, offset, 1);
+            page.bytes[offset] = byte;
+            let mask = page.read_only.get_or_insert_with(|| Box::new([0; (PAGE / 64) as usize]));
+            mask[offset / 64] |= 1u64 << (offset % 64);
         }
-        &mut page.bytes[offset..offset + len]
     }
 
     /// Reads `out.len()` bytes starting at `addr` (wrapping at the end of the address space).
@@ -149,7 +182,8 @@ impl Memory {
         let offset = (addr % PAGE) as usize;
         if offset + out.len() <= PAGE as usize {
             if self.pages.contains_key(&(addr / PAGE)) {
-                out.copy_from_slice(self.bytes(addr / PAGE, offset, out.len()));
+                let page = self.page(addr / PAGE, offset, out.len());
+                out.copy_from_slice(&page.bytes[offset..offset + out.len()]);
             } else {
                 // A page nothing wrote holds the background: computed, not materialised.
                 for (i, byte) in out.iter_mut().enumerate() {
@@ -160,24 +194,65 @@ impl Memory {
         }
         for (i, byte) in out.iter_mut().enumerate() {
             let at = addr.wrapping_add(i as u64);
-            *byte = self.bytes(at / PAGE, (at % PAGE) as usize, 1)[0];
+            let offset = (at % PAGE) as usize;
+            *byte = self.page(at / PAGE, offset, 1).bytes[offset];
         }
     }
 
-    /// Writes `bytes` starting at `addr` (wrapping at the end of the address space).
-    pub fn write(&mut self, addr: u64, bytes: &[u8]) {
+    /// Writes `bytes` starting at `addr` (wrapping at the end of the address space). Read-only
+    /// bytes are left intact, but the entire attempted write is recorded.
+    pub fn write(&mut self, mut addr: u64, mut bytes: &[u8]) {
         if let Some(log) = &mut self.log {
             log.push(Access { addr, len: bytes.len() as u32, write: true });
         }
-        let offset = (addr % PAGE) as usize;
-        if offset + bytes.len() <= PAGE as usize {
-            self.bytes(addr / PAGE, offset, bytes.len()).copy_from_slice(bytes);
-            return;
+        while !bytes.is_empty() {
+            let offset = (addr % PAGE) as usize;
+            let len = bytes.len().min(PAGE as usize - offset);
+            let page = self.page(addr / PAGE, offset, len);
+            let dst = &mut page.bytes[offset..offset + len];
+            if let Some(mask) = &page.read_only {
+                for (i, (&byte, dst)) in bytes.iter().zip(dst).enumerate() {
+                    let at = offset + i;
+                    if mask[at / 64] & (1u64 << (at % 64)) == 0 {
+                        *dst = byte;
+                    }
+                }
+            } else {
+                dst.copy_from_slice(&bytes[..len]);
+            }
+            bytes = &bytes[len..];
+            addr = addr.wrapping_add(len as u64);
         }
-        for (i, &byte) in bytes.iter().enumerate() {
-            let at = addr.wrapping_add(i as u64);
-            self.bytes(at / PAGE, (at % PAGE) as usize, 1)[0] = byte;
+    }
+
+    /// Executes the ordered checked-write effect shared by the IR and AST interpreters. An
+    /// unsuccessful check returns the terminating event; no data is accessed unless committed.
+    pub fn store_checked_if(
+        &mut self,
+        trace: &mut Trace,
+        va: Va,
+        addr: u64,
+        value: Value,
+        commit: bool,
+    ) -> Result<(), EventKind> {
+        const LEN: u32 = 4;
+        debug_assert_eq!(value.ty(), Ty::I32);
+        trace.events.push(Event { va, kind: EventKind::WriteCheck { addr, len: LEN } });
+        for i in 0..LEN {
+            let at = addr.wrapping_add(u64::from(i));
+            let offset = (at % PAGE) as usize;
+            let read_only = self.pages.get(&(at / PAGE)).and_then(|page| page.read_only.as_ref());
+            if self.write_ranges.as_ref().is_some_and(|ranges| !ranges.iter().any(|r| r.contains(&at)))
+                || read_only.is_some_and(|mask| mask[offset / 64] & (1u64 << (offset % 64)) != 0)
+            {
+                return Err(EventKind::WriteFault { addr: at });
+            }
         }
+        if commit {
+            self.store(addr, &value);
+            trace.events.push(Event { va, kind: EventKind::Store { addr, value } });
+        }
+        Ok(())
     }
 
     /// Little-endian load of a value whose type is a whole number of bytes.
@@ -338,6 +413,15 @@ impl Oracle for HashOracle {
 /// [`Trace::regs`] and [`Trace::values`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum EventKind {
+    /// A checked store attempts to obtain write permission without accessing data.
+    WriteCheck {
+        addr: u64,
+        len: u32,
+    },
+    /// The first byte denied write permission. The event VA is the faulting instruction.
+    WriteFault {
+        addr: u64,
+    },
     Store {
         addr: u64,
         value: Value,
@@ -387,6 +471,7 @@ impl EventKind {
         !matches!(
             self,
             EventKind::Store { .. }
+                | EventKind::WriteCheck { .. }
                 | EventKind::Call { .. }
                 | EventKind::Unknown { .. }
                 | EventKind::Intrinsic { .. }
@@ -480,6 +565,10 @@ impl Trace {
             text.push(']');
         };
         match event.kind {
+            EventKind::WriteCheck { addr, len } => {
+                write!(text, "check write of {len} bytes at {addr:#x}").ok()
+            }
+            EventKind::WriteFault { addr } => write!(text, "write fault at {addr:#x}").ok(),
             EventKind::Store { addr, value } => {
                 write!(text, "store {}:{} at {addr:#x}", value, value.bits()).ok()
             }
@@ -531,7 +620,7 @@ impl Trace {
         text
     }
 
-    /// Compares two traces event by event (provenance is not compared). `None` when they are
+    /// Compares two traces event by event (only a write fault compares provenance). `None` when they are
     /// equal under `options`; otherwise a description of the first difference.
     pub fn first_difference(&self, other: &Trace, options: &TraceCompare, isa: &IsaDesc) -> Option<String> {
         let kept = |event: &&Event| match (&event.kind, &options.ignore_stores) {
@@ -617,6 +706,9 @@ impl Trace {
                 }
             }
             (K::Return { snapshot: s1 }, K::Return { snapshot: s2 }) => lists(s1, s2),
+            (K::WriteFault { .. }, K::WriteFault { .. }) if a.va != b.va => {
+                Some("different write-fault instruction addresses".to_owned())
+            }
             (x, y) if x == y => None,
             _ => Some("different events".to_owned()),
         }
@@ -870,6 +962,17 @@ impl Interp {
                 run.trace
                     .events
                     .push(Event { va: func.inst_va(inst), kind: EventKind::Store { addr, value } });
+            }
+            Op::StoreCheckedIf => {
+                let args = func.args(inst);
+                let addr = self.slots[args[0].index()];
+                let value = self.get(func, args[1]);
+                let commit = self.slots[args[2].index()] & 1 != 0;
+                if let Err(fault) =
+                    run.memory.store_checked_if(run.trace, func.inst_va(inst), addr, value, commit)
+                {
+                    return Flow::End(fault);
+                }
             }
             Op::Call | Op::Unknown => return self.step_effect(run, inst),
             Op::CallDef | Op::EffectDef => {

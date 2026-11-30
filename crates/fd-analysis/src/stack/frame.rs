@@ -1,8 +1,8 @@
 //! `FrameInfo`: what the stack analysis found out about one function, as plain data.
 //!
 //! Offsets are relative to `entry_sp`, the stack pointer at function entry (which points at the return
-//! address). Everything here is cleared and refilled for each function, so one `FrameInfo` per worker
-//! thread serves every function without allocating in steady state.
+//! address), unless noted. Everything here is cleared and refilled for each function, so one
+//! `FrameInfo` per worker thread serves every function without allocating in steady state.
 
 use fd_core::Diagnostic;
 use fd_ir::{Function, Inst, RegId, RegSet};
@@ -38,6 +38,8 @@ pub enum MemoryReason {
     /// Wider than 64 bytes, or a store that does not write the whole slot (partial overlaps, mixed
     /// widths).
     Shape,
+    /// An overlapping checked write, or one whose range is unknown.
+    CheckedWrite,
     /// A frame address escapes and the escape rule lets it reach this slot.
     Escaped,
     /// Live across a call while (partly) below its stack pointer or in its shadow space.
@@ -90,7 +92,7 @@ pub struct Slot {
 /// How an exit leaves the stack.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Balance {
-    /// The stack pointer is where the ABI says (`entry_sp + return_address_bytes` at a return,
+    /// The stack pointer is where the ABI says (`entry_sp + return_address_bytes + return_pop` at a return,
     /// `entry_sp` at a tail call); it was removed from the snapshot.
     Balanced,
     /// The stack pointer is a known offset other than that; it stays in the snapshot.
@@ -121,7 +123,7 @@ pub struct ExitFrame {
 /// A prepared stack argument candidate of a call: the latest store to an argument position.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct StackArg {
-    /// Entry offset of the position (`sp_at_call + shadow + 8k`).
+    /// Offset of the position from entry SP, or from the call's SP if `CallFrame::relative`.
     pub offset: i64,
     /// Bytes stored (at most 8).
     pub size: u32,
@@ -140,12 +142,14 @@ pub struct CallFrame {
     pub inst: Inst,
     /// Entry offset of the stack pointer at the call, when provable on the entry base.
     pub sp: Option<i64>,
-    /// The stack pointer is no frame offset (after a dynamic allocation): the offsets of `args`
-    /// are from the call's stack pointer, not from the entry's.
+    /// The call has no exact entry SP offset: the offsets of `args` are from the call's SP.
     pub relative: bool,
-    /// Bit `k`: some store of the function writes the position `sp + shadow + 8k` exactly
-    /// (whether or not it reaches the call).
+    /// For calls with an entry offset only, bit `k`: some store writes at or covers
+    /// `sp + shadow + stride * k` exactly (whether or not it reaches the call).
     pub written: u32,
+    /// IA-32 with unknown entry SP: bit `k` marks a full word written at call SP + 4*k
+    /// in this block, after any earlier call or opaque effect. The stored value need not reach.
+    pub relative_words: u32,
     /// The call's prepared stack arguments: `FrameInfo::stack_args[args.0 .. args.0 + args.1]`, in
     /// argument order; a position without a store is left out.
     pub args: (u32, u32),
@@ -154,12 +158,14 @@ pub struct CallFrame {
     pub area_end: i64,
 }
 
-/// An incoming stack slot the function reads before writing it.
+/// An incoming stack slot whose entry value is read or may be observed through its address.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct StackInput {
     pub offset: i64,
     pub size: u32,
     pub area: Area,
+    /// Inferred from the address escaping, without a direct read establishing its width.
+    pub address_only: bool,
     /// The canonical entry load (`load(entry_sp + offset)` at the start of the entry block) when the
     /// slot was promoted; `None` when it stays memory.
     pub load: Option<Inst>,
@@ -180,7 +186,7 @@ pub struct Canary {
 /// Premises a promotion or removal relied on (ARCHITECTURE.md numbering).
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct Premises {
-    /// P4/P8(a): a slot was kept as an SSA value across a call, or a store reaching a call was removed.
+    /// P4/P8(a): promotion or a reaching stack argument relied on a callee's frame ownership.
     pub call_frame: bool,
     /// P8(b): a saved-register slot was promoted while a frame address escapes, or its store removed.
     pub compiler_slots: bool,
@@ -214,6 +220,9 @@ pub struct FrameInfo {
     pub exits: Vec<ExitFrame>,
     /// Every exit is balanced (and there is at least one exit).
     pub balanced: bool,
+    /// IA-32 leaf with no accesses through its stack pointer outside its locals, no other
+    /// stores or opaque effects, and no escaping stack address. Does not prove cleanup.
+    pub(crate) local_stack_leaf: bool,
     pub calls: Vec<CallFrame>,
     /// The tail calls made with the stack pointer at its entry value: `sp` is the offset a
     /// call instruction there would have (`return_address_bytes`), so that an argument's
@@ -222,6 +231,9 @@ pub struct FrameInfo {
     pub tail_calls: Vec<CallFrame>,
     pub stack_args: Vec<StackArg>,
     pub inputs: Vec<StackInput>,
+    /// A read of the first IA-32 incoming word on a bounded entry prefix, not a global
+    /// classification of the load. Only used for presentation.
+    pub first_stack_read_witness: Option<Inst>,
     pub canary: Option<Canary>,
     pub premises: Premises,
     pub diagnostics: Vec<Diagnostic>,
@@ -239,10 +251,12 @@ impl FrameInfo {
         self.preserved = RegSet::EMPTY;
         self.exits.clear();
         self.balanced = false;
+        self.local_stack_leaf = false;
         self.calls.clear();
         self.tail_calls.clear();
         self.stack_args.clear();
         self.inputs.clear();
+        self.first_stack_read_witness = None;
         self.canary = None;
         self.premises = Premises::default();
         self.diagnostics.clear();
@@ -266,6 +280,7 @@ impl FrameInfo {
             call.args.1 = args.iter().take_while(|arg| live(arg.store)).count() as u32;
         }
         self.inputs.retain(|input| input.load.is_none_or(live));
+        self.first_stack_read_witness = self.first_stack_read_witness.filter(|&inst| live(inst));
     }
 
     /// The prepared stack arguments of `call`.

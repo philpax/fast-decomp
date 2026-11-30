@@ -95,9 +95,10 @@ checked for overflow; `const`, `volatile`, `restrict`, storage classes, calling 
 `__attribute__`/`__declspec` are read and ignored, except `packed`, `aligned(N)` and `flag_enum`.
 Refused with a located message saying what to write instead: bit-fields, base-class lists
 (`struct D : B`), initializers, `s_<hex>_<n>`/`class_<hex>`/`*_vtbl`/`fd_*` names (the text's
-own), a member of a type of unknown size, a structure that contains itself by value. Preprocessor
-lines are not read (a warning; include guards and `#pragma once` are quiet). A function prototype
-or a variable in `types.h` is read and reported as unused (`sig` and `global` records do that).
+own), a member of a type of unknown size, a structure that contains itself by value. `types.h` is
+not preprocessed: apart from Win32 `#pragma pack` below, preprocessor lines are ignored with a
+warning (include guards and `#pragma once` are quiet). A function prototype or a variable in
+`types.h` is read and reported as unused (`sig` and `global` records do that).
 
 **Built-in names**: C's base types in any word order (`long unsigned int`), `<stdint.h>`'s,
 `size_t`, `ssize_t`, `ptrdiff_t`, `intptr_t`, `uintptr_t`, `bool`, `wchar_t`, `char16_t`,
@@ -109,6 +110,19 @@ Windows x64: 4, unsigned 16, 8): C's rules (alignment, padding, `packed`, `align
 with `@ offset` placed exactly there and the next one following it, members of a structure must
 not overlap (a union for that), `@size(N)` fixes the size (members beyond it are an error);
 without `@size`, C's size. Bounds: offsets, sizes and array lengths below 2^32, nesting 32.
+
+**Windows x86 packing.** Between top-level declarations, `#pragma pack(n)` sets the current maximum
+member alignment (`n` is an integer literal of value 1, 2, 4, 8, or 16), and `#pragma pack()`
+restores the default of 8. `#pragma pack(push)` saves the current setting;
+`#pragma pack(push, n)` saves it and then sets `n`; `#pragma pack(pop)` restores the saved setting.
+A definition uses the setting in effect at its body; embedding a previously defined aggregate
+can reduce its placement alignment but does not change its size, member offsets, or array stride.
+Explicit record alignment still applies, and the dialect's GNU `packed` attribute still gives
+members alignment 1. The whole `types.h` is read in order: a push can be popped by a later
+`types --decl` append. Named stack entries, `pop` with arguments, `show`, macro arguments, and a
+pop without a matching push are errors. Only literal directives in the input are read; use
+preprocessed declarations if packing depends on macros or conditional branches. On other ABIs
+`#pragma pack` continues to be ignored with a warning.
 
 **Field records** merge into the laid-out structures: a member of `types.h` at the same offset
 and size is replaced (a note says which), an overlap with another member is refused
@@ -147,6 +161,14 @@ and registers remain (parameters `name`, `name_1`), else in memory; Windows x64 
 when it is 1, 2, 4 or 8 bytes, else by pointer to a copy. A structure result larger than registers
 hold comes back through a hidden pointer passed first. A `long double` has no location the text
 can print: it is left out and reported (`sig-unplaced`).
+
+On Windows x86, `--sig` accepts `__cdecl`, `__stdcall`, `__thiscall`, and `__fastcall`. A
+`__thiscall` signature takes an explicit first pointer parameter as the receiver in ECX, as in
+`void __thiscall update(struct Player *this, int32_t amount)`. For `__fastcall`, the first two
+eligible word-sized integer or pointer parameters use ECX and EDX. The first stack parameter
+starts at entry ESP + 4 for each convention. Ambiguous or unsupported placements are reported.
+These are project assertions about the displayed interface. Stack cleanup and call effects still
+come from the code or from independently known callee facts.
 
 The signature replaces the analysis's parameter list and result in the text: the declaration
 uses the project's names and types (`int32_t take_damage(struct Player *this, int32_t amount,

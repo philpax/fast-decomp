@@ -3,12 +3,15 @@
 ## What fast-decomp does not do
 
 - **AArch64** (Apple Silicon, Android) is not decompiled. Mach-O arm64 files load and `info`
-  describes them; every other command stops with `unsupported architecture: function discovery
-  handles x86-64 only`. 32-bit x86, ARM32 and other architectures are refused when loading.
-- **x87 floating point, MMX and AVX-512** are not lifted. Each such instruction is an explicit
-  `__unknown("unlifted fld", ...)` effect bounded by the registers it reads and writes. 64-bit
-  compilers use x87 only for `long double` and in old runtime code (the mingw C runtime,
-  `fmod`); AVX-512 appears in hand-optimised libraries (node's crypto code).
+  describes them. Commands that discover functions report an unsupported architecture.
+- **IA-32** decompilation covers linked i386 PE32 and ELF32 images. The 32-bit C++ class,
+  debug-info and library-signature enrichments are unavailable. Calls with unknown stack
+  cleanup can leave stack accesses explicit. See the [IA-32 scope](../internals/X86.md).
+- **x87 arithmetic, MMX and AVX-512** are printed as explicit `__unknown(...)` effects bounded
+  by the registers they read and write. IA-32 lifts `WAIT` (including deferred x87 faults) and
+  the no-wait state reads `FNSTCW m16` and `FNSTSW AX`. IA-32 compilers can use x87 for ordinary
+  floating-point code. On x86-64 it appears in `long double` and older runtime code. AVX-512
+  appears in hand-optimised libraries such as node's crypto code.
 - **C++ exception handling** is shown as it is compiled: catch blocks and cleanup code are separate
   functions (MSVC funclets, gcc landing pads) and the throwing calls are ordinary calls; there is
   no `try`/`catch` in the parent function.
@@ -30,8 +33,8 @@
 | Message | Meaning |
 | --- | --- |
 | `unsupported file: unknown format (magic ..)` | not a PE, ELF or Mach-O file (a zip, a script, a resource file) |
-| `unsupported file: ELF32 (ARM) ...`, `unsupported file: PE32 (32-bit) image for ...` | a 32-bit or non-x86-64 executable |
-| `unsupported architecture: function discovery handles x86-64 only, the image is Aarch64` | an arm64 Mach-O: only `info` works |
+| `unsupported file: ELF32 (ARM) ...`, `unsupported file: PE32 (32-bit) image for ...` | an unsupported file-width and machine combination |
+| `unsupported architecture: function discovery handles x86-64 and IA-32, the image is Aarch64` | an arm64 Mach-O: only `info` works |
 | `the project in BIN.fdproj describes another binary ...` | the binary changed since `project init` (a new build): see "A stale project" below |
 | `no function is named ...`, followed by candidates | use one of the listed names, the C name, or `--address` |
 | `N functions are named ...; choose one with --address or its C name` | several functions have that short name (overloads, static functions of two files) |

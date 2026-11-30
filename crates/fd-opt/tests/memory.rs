@@ -206,9 +206,20 @@ fn a_wrong_fold_is_caught_by_the_equivalence_check() {
 }
 
 #[test]
+fn fixed_memory_survives_an_overlapping_store() {
+    // Like correctgraylist under an edge-biased state: an earlier store reaches the bytes of
+    // the ELF magic, then a load of the magic is folded under P5.
+    let table = Table { base: 0, bytes: b"\x7fELF".to_vec(), lie: false };
+    let body = "v0:64 = const 0; v1:32 = load v0; v2:64 = const 2; store v2, v1; \
+                v4:32 = load v0; v5:64 = zext v4; return [r0=v5]";
+    let (after, loads, _) = simplified(body, &table, &table).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(loads, 2, "{}", canonical(&after));
+}
+
+#[test]
 fn fixed_memory_survives_a_scribbling_call() {
     // A call that may write memory is passed the table's address; the oracle scribbles there on
-    // odd runs, but the fixed bytes are restored: the load after the call still reads the image.
+    // odd runs, but the fixed bytes are read-only: the load after the call still reads the image.
     let table = Table::new(0x1000, 0x100, 0x10);
     let body = "v0:64 = const 0x1008; v1:64 = entryreg sp; v2 = call v0 mem=rw [r0=v0, sp=v1] -> {}; \
                 v3:64 = load v0; return [r0=v3, sp=v1]";

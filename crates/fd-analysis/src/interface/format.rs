@@ -6,6 +6,21 @@ use super::ValueClass;
 /// these rules do not model (positional arguments, `long double`, an unknown conversion), and
 /// then nothing may be concluded from it.
 pub(crate) fn printf_args(format: &[u8], out: &mut Vec<ValueClass>) -> bool {
+    parse_printf(format, out, PrintfMode::RegisterClasses)
+}
+
+/// The VC8 narrow printf subset whose operands are unambiguous single IA-32 stack words.
+pub(crate) fn printf_word_args(format: &[u8], out: &mut Vec<ValueClass>) -> bool {
+    parse_printf(format, out, PrintfMode::Ia32Word)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PrintfMode {
+    RegisterClasses,
+    Ia32Word,
+}
+
+fn parse_printf(format: &[u8], out: &mut Vec<ValueClass>, mode: PrintfMode) -> bool {
     out.clear();
     let mut i = 0;
     while i < format.len() {
@@ -18,8 +33,9 @@ pub(crate) fn printf_args(format: &[u8], out: &mut Vec<ValueClass>) -> bool {
             i += 1;
             continue;
         }
-        // Flags.
-        while format.get(i).is_some_and(|c| b"-+ #0'".contains(c)) {
+        // The grouping flag is not part of the VC8 dialect.
+        let flags = if mode == PrintfMode::Ia32Word { &b"-+ #0"[..] } else { &b"-+ #0'"[..] };
+        while format.get(i).is_some_and(|c| flags.contains(c)) {
             i += 1;
         }
         // Width and precision: digits, or `*` (an `int` argument). A digit run followed by `$` is a
@@ -42,6 +58,17 @@ pub(crate) fn printf_args(format: &[u8], out: &mut Vec<ValueClass>) -> bool {
             if format.get(i) == Some(&b'$') {
                 return false;
             }
+        }
+        if mode == PrintfMode::Ia32Word {
+            // Deliberately reject every modifier and the wide aliases C/S, as well as
+            // floating-point and %n (disabled by default in VC8).
+            out.push(match format.get(i) {
+                Some(b'd' | b'i' | b'o' | b'u' | b'x' | b'X' | b'c') => ValueClass::Int,
+                Some(b's' | b'p') => ValueClass::Pointer,
+                _ => return false,
+            });
+            i += 1;
+            continue;
         }
         // Length modifiers: they change the C type, not the register class, except `L`.
         let mut long_double = false;
@@ -158,6 +185,19 @@ mod tests {
         assert_eq!(printf("%Lf"), None);
         assert_eq!(printf("%k"), None);
         assert_eq!(printf("trailing %"), None);
+    }
+
+    #[test]
+    fn printf_words_refuse_unsupported_vc8_formats() {
+        let mut out = Vec::new();
+        assert!(printf_word_args(b"%% %s %d %*.*s %08x %p", &mut out));
+        assert_eq!(out, [Pointer, Int, Int, Int, Pointer, Int, Pointer]);
+        for format in [
+            "%ls", "%ws", "%S", "%C", "%hd", "%ld", "%lld", "%I64d", "%Iu", "%zu", "%f", "%Lf", "%1$d",
+            "%*2$d", "%.*2$s", "%'d", "%k", "%n", "%", "%d %f",
+        ] {
+            assert!(!printf_word_args(format.as_bytes(), &mut out), "{format}");
+        }
     }
 
     #[test]

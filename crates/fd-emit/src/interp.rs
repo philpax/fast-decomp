@@ -252,6 +252,14 @@ impl Exec<'_> {
                 self.memory.store(addr, &value);
                 self.trace.events.push(Event { va: node.va, kind: EventKind::Store { addr, value } });
             }
+            Stmt::StoreCheckedIf { addr, value, commit } => {
+                let addr = value!(self.eval(addr)).low_u64();
+                let value = value!(self.eval(value));
+                let commit = value!(self.test(commit));
+                if let Err(fault) = self.memory.store_checked_if(self.trace, node.va, addr, value, commit) {
+                    return Flow::End(fault);
+                }
+            }
             Stmt::Effect(effect) | Stmt::Exit(effect) => {
                 if let Err(kind) = self.effect(effect) {
                     return Flow::End(kind);

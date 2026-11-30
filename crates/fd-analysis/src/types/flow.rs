@@ -84,15 +84,23 @@ pub(super) fn record(
             params[k] = local;
         }
     }
-    // Frame slots and globals: 64-bit loads and stores at constant addresses.
+    // Frame slots and globals: pointer-sized loads and stores at constant addresses.
     for block in func.blocks() {
         for inst in func.block_insts(block) {
             let (addr, value, write) = match func.op(inst) {
+                Op::StoreCheckedIf => {
+                    if func.isa().ptr_bits == 32
+                        && let Some(addr) = func.const_u64(func.args(inst)[0])
+                    {
+                        facts.push(FlowFact { value: inst, kind: FlowKind::GlobalStoreOther(Va(addr)) });
+                    }
+                    continue;
+                }
                 Op::Load => (func.args(inst)[0], inst, false),
                 Op::Store => (func.args(inst)[0], func.args(inst)[1], true),
                 _ => continue,
             };
-            if func.ty(value).bits() != 64 || (write && func.const_u64(value) == Some(0)) {
+            if func.ty(value) != func.isa().ptr_ty() || (write && func.const_u64(value) == Some(0)) {
                 continue;
             }
             let cell = if let Some(address) = func.const_u64(addr) {
@@ -135,6 +143,8 @@ pub(super) fn record(
                                 }
                                 None => continue,
                             },
+                            // Do not recover a type from this slot's other, flow-insensitive stores.
+                            Reach::CheckedWrite => continue,
                             _ if o >= 0 => continue,
                             _ => FlowKind::FrameLoad(o),
                         },
@@ -161,7 +171,7 @@ pub(super) fn record(
             }
         }
     }
-    // The slots whose pointee the function reads or writes 64 bits in (`TypeShape::points`).
+    // The slots whose pointee the function reads or writes a pointer-sized value in (`TypeShape::points`).
     shape.points = 0;
     shape.writes = 0;
     let slots_of = |v: Inst| {
@@ -215,7 +225,7 @@ pub(super) fn record(
             // reads or writes through it.
             if points {
                 let base = constant_offset(func, value).map_or(value, |(b, _)| b);
-                if func.ty(base).bits() == 64 && !is_const(func, base) {
+                if func.ty(base) == func.isa().ptr_ty() && !is_const(func, base) {
                     let root = Inst::from_u32(s.find(base));
                     shape.points |= slots_of(root);
                     if writes {
@@ -258,14 +268,17 @@ pub(super) fn record(
             }
         }
     }
-    // Fields: 64-bit loads and stores at constant offsets (the accesses are sorted by base class
+    // Fields: pointer-sized loads and stores at constant offsets (the accesses are sorted by base class
     // now, their roots filled), and the vtables stored into objects (an object built here; per
     // object value, the most derived of the classes stored: a constructor stores its bases'
     // tables first).
     fs.vtables.clear();
     for i in 0..s.accesses.len() {
         let a = s.accesses[i];
-        if a.stride != 0 || a.bits != 64 || !(0..MAX_OFFSET).contains(&a.offset) {
+        if a.stride != 0
+            || u32::from(a.bits) != u32::from(func.isa().ptr_bits)
+            || !(0..MAX_OFFSET).contains(&a.offset)
+        {
             continue;
         }
         let base = Inst::from_u32(a.root);
@@ -536,7 +549,7 @@ fn arg_fact(
         }
         // The address of a global (a cell), or another constant: no object of a class.
         let materialised = ctx.address.is_some_and(|is| is(func.inst_va(value), address));
-        if points && materialised && func.ty(value).bits() == 64 {
+        if points && materialised && func.ty(value) == func.isa().ptr_ty() {
             facts.push(FlowFact {
                 value: call,
                 kind: FlowKind::ArgGlobal { callee: target, slot, address: Va(address) },
@@ -685,11 +698,11 @@ fn local(value: Inst) -> FlowLocal {
     }
 }
 
-/// The class of `v` when it may hold an object: 64 bits, not a frame address (other than an
+/// The class of `v` when it may hold an object: pointer width, not a frame address (other than an
 /// object of the frame, [`frame_objects`]), not decided an integer or a float (a value only
 /// passed on has no kind yet).
 fn candidate(func: &Function, s: &mut TypeScratch, v: Inst) -> Option<Inst> {
-    if v.is_none() || v.index() >= s.parent.len() || is_const(func, v) || func.ty(v).bits() != 64 {
+    if v.is_none() || v.index() >= s.parent.len() || is_const(func, v) || func.ty(v) != func.isa().ptr_ty() {
         return None;
     }
     let root = s.find(v);
@@ -697,7 +710,10 @@ fn candidate(func: &Function, s: &mut TypeScratch, v: Inst) -> Option<Inst> {
     if flags & FRAME != 0 {
         return frame_object(func, s, v).map(|_| Inst::from_u32(root));
     }
-    if matches!(decide(flags, 64).0.kind, Kind::Int | Kind::Float) {
+    if matches!(
+        decide(flags, u32::from(func.isa().ptr_bits), u32::from(func.isa().ptr_bits)).0.kind,
+        Kind::Int | Kind::Float
+    ) {
         return None;
     }
     Some(Inst::from_u32(root))
@@ -714,7 +730,7 @@ fn frame_object(func: &Function, s: &TypeScratch, v: Inst) -> Option<u32> {
 }
 
 /// The objects of the function's own frame (`TypeScratch::frame_objects`): a constant address
-/// point stored into the 8 bytes at `entry sp + offset` (below the entry stack pointer), or the
+/// point stored into the pointer-sized cell at `entry sp + offset` (below the entry stack pointer), or the
 /// address passed as `this` to a constructor candidate; of several classes the most derived
 /// (none when unrelated). Their addresses get the class (`Built`): an object on the stack
 /// (`OS_Windows os;` in `main`, whose constructor stores `this` into the singleton) is an object
@@ -735,12 +751,21 @@ fn frame_objects(
         |v: Inst| constant_offset(func, v).filter(|&(b, o)| is_frame(func, abi, b) && o < 0).map(|(_, o)| o);
     for block in func.blocks() {
         for inst in func.block_insts(block) {
+            if func.op(inst) == Op::StoreCheckedIf {
+                if let Some(o) = frame_offset(func.args(inst)[0]) {
+                    fs.other_stores.push((o, o.saturating_add(4)));
+                } else {
+                    s.frame_objects.clear();
+                    return;
+                }
+                continue;
+            }
             if func.op(inst) != Op::Store {
                 continue;
             }
             let (addr, value) = (func.args(inst)[0], func.args(inst)[1]);
             let Some(o) = frame_offset(addr) else { continue };
-            let constant = func.const_u64(value).filter(|_| func.ty(value).bits() == 64);
+            let constant = func.const_u64(value).filter(|_| func.ty(value) == func.isa().ptr_ty());
             match constant.and_then(|c| classes.vtable_class(c)) {
                 Some(class) => s.frame_objects.push((o, class)),
                 // (An address of the image: the table of a class the model does not have, an
@@ -774,7 +799,11 @@ fn frame_objects(
     let mut i = 0;
     while i < s.frame_objects.len() {
         let (o, mut best) = (s.frame_objects[i].0, Some(s.frame_objects[i].1));
-        let overwritten = fs.other_stores.iter().take_while(|w| w.0 < o + 8).any(|w| w.1 > o);
+        let overwritten = fs
+            .other_stores
+            .iter()
+            .take_while(|w| w.0 < o + i64::from(func.isa().ptr_bits / 8))
+            .any(|w| w.1 > o);
         if overwritten {
             best = None;
         }
@@ -798,7 +827,7 @@ fn frame_objects(
     // The values that are their addresses.
     for block in func.blocks() {
         for inst in func.block_insts(block) {
-            if func.ty(inst).bits() == 64
+            if func.ty(inst) == func.isa().ptr_ty()
                 && matches!(func.op(inst), Op::Add | Op::Sub)
                 && let Some(class) = frame_object(func, s, inst)
                 && let Some(local) = candidate(func, s, inst)
@@ -810,13 +839,15 @@ fn frame_objects(
     }
 }
 
-/// What a 64-bit frame load at `offset` from the entry stack pointer reads, by the store that
+/// What a pointer-sized frame load at `offset` from the entry stack pointer reads, by the store that
 /// reaches it.
 enum Reach {
-    /// The value of the last store to the same 8 bytes on the one path back to it.
+    /// The value of the last store to the same bytes on the one path back to it.
     Store(Inst),
     /// Nothing on the way back to the function's entry wrote them: the value they had at entry.
     Entry,
+    /// A checked write may have overwritten these bytes.
+    CheckedWrite,
     /// Not known: a merge of paths, a store of other bytes over them, a callee given an address
     /// at or below them, an effect the walk does not see through, or the walk's bound.
     Unknown,
@@ -826,7 +857,7 @@ enum Reach {
 const REACH_STEPS: usize = 512;
 const REACH_BLOCKS: usize = 16;
 
-/// The store reaching the frame load `load` of the 8 bytes at `offset`: back through its block
+/// The store reaching the pointer-sized frame load `load` at `offset`: back through its block
 /// and then the chain of blocks with one predecessor. A store through a pointer not derived from
 /// the stack pointer does not touch the frame (premise P6); a call that is given the address of a
 /// frame byte within `FRAME_SPAN` below the slot (an object there it may fill; for a slot of the
@@ -865,10 +896,10 @@ fn reaching_store(func: &Function, abi: &AbiDesc, load: Inst, offset: i32, fs: &
                     };
                     let bytes = i64::from(func.ty(value).bits() / 8);
                     let slot = i64::from(offset);
-                    if at == slot && bytes == 8 {
+                    if at == slot && bytes == i64::from(func.isa().ptr_bits / 8) {
                         return Reach::Store(value);
                     }
-                    if at < slot + 8 && at + bytes > slot {
+                    if at < slot + i64::from(func.isa().ptr_bits / 8) && at + bytes > slot {
                         return Reach::Unknown;
                     }
                 }
@@ -881,6 +912,15 @@ fn reaching_store(func: &Function, abi: &AbiDesc, load: Inst, offset: i32, fs: &
                         args[head..].iter().zip(regs.iter()).any(|(&a, &reg)| reg != abi.sp && reaches(a));
                     if passed {
                         return Reach::Unknown;
+                    }
+                }
+                Op::StoreCheckedIf => {
+                    let dest = constant_offset(func, func.args(inst)[0]);
+                    if dest.is_none_or(|(base, at)| {
+                        !is_frame(func, abi, base)
+                            || (at < slot + i64::from(func.isa().ptr_bits / 8) && at.saturating_add(4) > slot)
+                    }) {
+                        return Reach::CheckedWrite;
                     }
                 }
                 Op::Unknown => return Reach::Unknown,
@@ -936,7 +976,9 @@ fn flow_slot(abi: &AbiDesc, loc: Loc) -> Option<usize> {
 /// The flow's parameter slot of the stack argument at `offset` from the entry stack pointer
 /// (the first [`super::FLOW_STACK_SLOTS`] stack arguments: slots 6 and 7).
 fn stack_slot(abi: &AbiDesc, offset: i32) -> Option<usize> {
-    let first = 8 + i64::from(abi.shadow_space);
+    let first = i64::from(abi.return_address_bytes) + i64::from(abi.shadow_space);
+    let stride = i64::from(abi.stack_slot_bytes);
     let at = i64::from(offset) - first;
-    (at >= 0 && at % 8 == 0 && at / 8 < super::FLOW_STACK_SLOTS as i64).then(|| 6 + (at / 8) as usize)
+    (at >= 0 && at % stride == 0 && at / stride < super::FLOW_STACK_SLOTS as i64)
+        .then(|| 6 + (at / stride) as usize)
 }

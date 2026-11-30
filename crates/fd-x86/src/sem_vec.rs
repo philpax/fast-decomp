@@ -702,7 +702,7 @@ impl Lifter<'_, '_> {
             // ---- AVX only ----
             M::Vzeroupper | M::Vzeroall => {
                 let zero = self.c(Ty::I128, 0);
-                for n in 0..16 {
+                for n in 0..if self.ptr_ty() == Ty::I32 { 8 } else { 16 } {
                     if ins.mnemonic() == M::Vzeroall {
                         self.set(regs::xmm(n), zero);
                     }

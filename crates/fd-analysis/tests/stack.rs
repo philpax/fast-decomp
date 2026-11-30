@@ -714,3 +714,53 @@ fn a_save_slot_lies_above_a_call_whose_stack_pointer_is_unknown() {
     assert_eq!(run.slot(-8).kind, SlotKind::Saved(RBX));
     assert!(run.frame.preserved.contains(RBX));
 }
+
+#[test]
+fn prepush_call_barrier_is_unchanged_on_x64() {
+    use fd_analysis::interface::{Callee, CalleeFacts, Evidence, InterfaceContext, Summary};
+    use fd_analysis::{AnalysisScratch, Context, Facts, analyze_stack_stage};
+    use fd_ir::Va;
+
+    struct DirectLeaf(Summary);
+    impl CalleeFacts for DirectLeaf {
+        fn callee(&self, _site: Va, target: Option<Va>, _tail: bool) -> Callee<'_> {
+            match target {
+                Some(Va(0x2000)) => Callee::Summary(&self.0, Evidence::Proven),
+                _ => Callee::Unknown,
+            }
+        }
+    }
+    // Even if an external facts provider offers the IA-32 proof, the x64 walk must not use it.
+    let leaf = DirectLeaf(Summary {
+        known: true,
+        balanced: true,
+        stack_cleanup: Some(0),
+        stack_neutral_leaf: true,
+        ..Summary::default()
+    });
+    let mut func = function(
+        "
+        b0:
+          v0:64 = entryreg rsp
+          v1:64 = const 8
+          v2:64 = sub v0, v1
+          v3:64 = const 42
+          store v2, v3
+          v4:64 = const 0x2000
+          v5 = call v4 direct=0x2000 [rsp=v2] -> {}
+          v6:64 = const 0x3000
+          v7 = call v6 direct=0x3000 [rsp=v2] -> {}
+          v8:64 = add v0, v1
+          return [rsp=v8]
+        ",
+    );
+    let ctx = Context {
+        interface: InterfaceContext { callees: Some(&leaf), ..Default::default() },
+        ..Context::default()
+    };
+    let mut facts = Facts::default();
+    analyze_stack_stage(&mut func, &SYSV, &ctx, &mut facts, &mut AnalysisScratch::new());
+    let [first, second] = facts.frame.calls.as_slice() else { panic!("expected both calls") };
+    assert_eq!(facts.frame.call_args(first).len(), 1);
+    assert!(facts.frame.call_args(second).is_empty());
+}

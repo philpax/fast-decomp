@@ -316,6 +316,131 @@ fn the_agent_loop_on_the_fixture() {
 }
 
 #[test]
+fn win32_project_signatures_through_cli() {
+    use fd_project::json::{Json, parse};
+
+    let dir = scratch("win32-conventions");
+    let binary = "conventions.exe";
+    std::fs::write(dir.join(binary), include_bytes!("fixtures/pe32-project-conventions.exe"))
+        .expect("copy the linked PE32 fixture");
+    ok_in(&dir, &["project", "init", binary]);
+    let stack = &[("lhs", "stack+0x4"), ("rhs", "stack+0x8")][..];
+    let cases = [
+        ("0x401000", "__cdecl", "int __cdecl c_entry(int lhs, int rhs)", stack, "return lhs - rhs;"),
+        ("0x401009", "__stdcall", "int __stdcall s_entry(int lhs, int rhs)", stack, "return lhs - rhs;"),
+        (
+            "0x401014",
+            "__thiscall",
+            "int __thiscall t_entry(int *receiver, int mask, int bias)",
+            &[("receiver", "ecx"), ("mask", "stack+0x4"), ("bias", "stack+0x8")][..],
+            "return (*(uint32_u *)receiver ^ mask) + bias;",
+        ),
+        (
+            "0x401021",
+            "__fastcall",
+            "int __fastcall f_entry(int *base, int delta, int bias)",
+            &[("base", "ecx"), ("delta", "edx"), ("bias", "stack+0x4")][..],
+            "return *(uint32_u *)base - delta + bias;",
+        ),
+    ];
+    for (address, convention, signature, locations, body) in cases {
+        let cmd = ["decompile", binary, "--address", address];
+        let before = ok_in(&dir, &cmd);
+        assert!(!before.contains("(asserted)"), "{before}");
+        ok_in(&dir, &["annotate", binary, "func", address, "--sig", signature]);
+        let after = ok_in(&dir, &cmd);
+        assert!(after.contains(&format!("signature (project): {signature}")), "{after}");
+        assert!(after.contains(&format!("/* {convention} (asserted) */")), "{after}");
+        assert!(after.contains(body), "{after}");
+        for prefix in [" *   signature:", " *   summary:"] {
+            assert_eq!(
+                before.lines().find(|line| line.starts_with(prefix)).expect(prefix),
+                after.lines().find(|line| line.starts_with(prefix)).expect(prefix),
+                "{after}"
+            );
+        }
+
+        let json = ok_in(&dir, &["decompile", binary, "--address", address, "--json"]);
+        let doc = parse(&json).expect("decompile JSON");
+        let sig = doc.get("signature").expect("signature");
+        assert_eq!(sig.get("source").and_then(Json::as_str), Some("project"));
+        let label = sig.get("convention").expect("convention");
+        assert_eq!(label.get("name").and_then(Json::as_str), Some(convention));
+        assert_eq!(label.get("status").and_then(Json::as_str), Some("asserted"));
+        assert!(label.get("proven_purge").is_none());
+        let Some(Json::Array(params)) = sig.get("params") else { panic!("expected parameter list: {json}") };
+        let placed: Vec<_> = params
+            .iter()
+            .map(|p| {
+                assert_eq!(p.get("status").and_then(Json::as_str), Some("asserted"));
+                (
+                    p.get("name").and_then(Json::as_str).unwrap(),
+                    p.get("location").and_then(Json::as_str).unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(placed, locations, "{json}");
+    }
+    let check = ok_in(&dir, &["project", "check", binary, "--json"]);
+    assert!(check.contains("\"ok\": true") && !check.contains("sig-unplaced"), "{check}");
+    // Legacy variadic stdcall declarations still bind as cdecl with an explicit finding.
+    let variadic = "int __stdcall c_entry(int lhs, int rhs, ...)";
+    ok_in(&dir, &["annotate", binary, "func", "0x401000", "--sig", variadic]);
+    let check = ok_in(&dir, &["project", "check", binary, "--json"]);
+    assert!(check.contains("\"ok\": true") && check.contains("sig-convention"), "{check}");
+    let text = ok_in(&dir, &["decompile", binary, "--address", "0x401000"]);
+    assert!(text.contains(variadic) && text.contains("`__cdecl` argument placement"), "{text}");
+}
+
+#[test]
+fn win32_types_decl_pack_round_trips_through_the_project() {
+    let dir = scratch("win32-pack");
+    let binary = "pack.exe";
+    std::fs::write(dir.join(binary), include_bytes!("fixtures/pe32-project-conventions.exe"))
+        .expect("copy the linked PE32 fixture");
+    ok_in(&dir, &["project", "init", binary]);
+    let project = dir.join("pack.exe.fdproj");
+    let header = project.join(fd_project::TYPES_FILE);
+    let original = std::fs::read(&header).unwrap();
+    let push = "#pragma pack(push,1)\nstruct Pair @size(5) { uint8_t tag; uint32_t value; };";
+    let dry = ok_in(&dir, &["annotate", binary, "types", "--decl", push, "--dry-run"]);
+    assert!(dry.contains("would add struct Pair"), "{dry}");
+    assert_eq!(std::fs::read(&header).unwrap(), original);
+    ok_in(&dir, &["annotate", binary, "types", "--decl", push]);
+
+    // The second append reparses the first and sees its open packing scope.
+    let resume = "struct Bundle { uint8_t tag; struct Pair pairs[2]; };\n\
+                  #pragma pack(pop)\n\
+                  struct Restored { uint8_t tag; uint32_t value; };";
+    let added = ok_in(&dir, &["annotate", binary, "types", "--decl", resume]);
+    assert!(added.contains("added struct Bundle, struct Restored"), "{added}");
+    let loaded = fd_project::Project::load(&project, fd_project::ctype::Abi::Win32).unwrap();
+    assert!(loaded.problems.is_empty(), "{:?}", loaded.problems);
+    let store = &loaded.types;
+    let bundle = store.record_by_name("Bundle").unwrap();
+    let leaves = fd_project::ctype::layout::leaves(store, bundle);
+    assert!(leaves.iter().any(|l| l.path == "pairs[1].value" && l.offset == 7 && l.bits == 32));
+    let check = ok_in(&dir, &["project", "check", binary, "--json"]);
+    assert!(check.contains("\"ok\": true"), "{check}");
+
+    let valid = std::fs::read(&header).unwrap();
+    for (directive, message) in [("pop", "no matching push"), ("push, saved, 4", "unsupported")] {
+        let invalid = format!("\n#pragma pack({directive})\nstruct NotAdded {{ char tag; }};");
+        let result = fast_decomp_in(&dir, &["annotate", binary, "types", "--decl", &invalid]);
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert_eq!(result.status.code(), Some(1), "{stderr}");
+        assert!(stderr.contains("types (line 2 of --decl)") && stderr.contains(message), "{stderr}");
+        assert_eq!(std::fs::read(&header).unwrap(), valid);
+    }
+
+    ok_in(&dir, &["export", binary, "--out", "out", "--jobs", "2"]);
+    let rendered = std::fs::read_to_string(dir.join("out/types.h")).unwrap();
+    for (tag, size) in [("Pair", 5), ("Bundle", 11), ("Restored", 8)] {
+        assert!(rendered.contains(&format!("_Static_assert(sizeof(struct {tag}) == {size},")), "{rendered}");
+    }
+}
+
+#[test]
 fn the_agent_loop_on_the_corpus() {
     let Ok(corpus) = std::env::var("FD_CORPUS") else {
         eprintln!("skipped: FD_CORPUS is not set");

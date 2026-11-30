@@ -114,7 +114,7 @@ fn mask(bits: u32) -> u64 {
 }
 
 /// `value` (a constant of `bits` <= 64 bits) read as signed.
-fn sext64(value: u64, bits: u32) -> i64 {
+pub(crate) fn signed_at_width(value: u64, bits: u32) -> i64 {
     if bits == 0 || bits >= 64 {
         return value as i64;
     }
@@ -144,6 +144,7 @@ impl Printer<'_> {
                     VarClass::Unsigned => Repr::Z,
                 },
                 Expr::FrameAddr(_) => Repr::P,
+                Expr::Load(addr) if pointer_param(ast, input, addr, bits).is_some() => Repr::P,
                 Expr::Call(effect) if untyped_import_call(input, &ast.effects[effect]) => Repr::P,
                 // `p + c` where `p`'s structure has a field at `c`: `&p->field`.
                 Expr::Op { op: Op::Add, args, .. } if field_at(ast, input, args).is_some() => Repr::P,
@@ -178,7 +179,9 @@ impl Printer<'_> {
             }
         }
         for node in ast.stmts.iter() {
-            if let crate::ast::Stmt::Store { addr, .. } = node.stmt {
+            if let crate::ast::Stmt::Store { addr, .. } | crate::ast::Stmt::StoreCheckedIf { addr, .. } =
+                node.stmt
+            {
                 accessed(reprs, addr);
             }
         }
@@ -393,8 +396,8 @@ impl Printer<'_> {
         }
     }
 
-    /// The pointer and the offset of `id` when it is an address computed from a pointer, 64
-    /// bits: `p + x`, `x + p` or `p - x` of a pointer `p` (or such a sum) and an integer `x`,
+    /// The pointer and the offset of `id` when it is an address computed at pointer width:
+    /// `p + x`, `x + p` or `p - x` of a pointer `p` (or such a sum) and an integer `x`,
     /// unless `x` is a constant outside a field-like range (-64 KiB to 1 MiB: a far constant is no
     /// offset into the object). Where a pointer is wanted it prints as byte arithmetic on the
     /// pointer, `p + x` (GNU C: arithmetic on a `void *` counts bytes) or `(void *)p + x`.
@@ -404,12 +407,12 @@ impl Printer<'_> {
         }
         let node = self.ast.exprs[id];
         let Expr::Op { op: op @ (Op::Add | Op::Sub), sub, args, .. } = node.expr else { return None };
-        if !sub.lane().is_scalar() || node.ty.bits() != 64 {
+        if !sub.lane().is_scalar() || node.ty != self.input.func.isa().ptr_ty() {
             return None;
         }
         let base = |x: ExprId| self.repr(x) == Repr::P || self.pointer_sum(x).is_some();
         let offset = |x: ExprId| match self.ast.expr(x) {
-            Expr::Const(c) => (-0x10000..0x10_0000).contains(&(c as i64)),
+            Expr::Const(c) => (-0x10000..0x10_0000).contains(&signed_at_width(c, node.ty.bits())),
             _ => true,
         };
         if base(args[0]) && offset(args[1]) {
@@ -430,16 +433,21 @@ impl Printer<'_> {
     /// variable; and, unless a `void *` is needed (`void_only`), a frame array (`uint8_t[]`) or a
     /// string literal.
     fn byte_pointer(&self, id: ExprId, void_only: bool) -> bool {
+        let void = |pointee| {
+            self.input
+                .facts
+                .structs
+                .get(pointee as usize)
+                .is_none_or(|record| record.pointer.is_none() && !text::is_identifier(record.name))
+        };
         match self.ast.expr(id) {
             Expr::Var(var) => match self.ast.vars[var].class {
-                VarClass::Pointer(pointee) => self
-                    .input
-                    .facts
-                    .structs
-                    .get(pointee as usize)
-                    .is_none_or(|record| record.pointer.is_none() && !text::is_identifier(record.name)),
+                VarClass::Pointer(pointee) => void(pointee),
                 _ => false,
             },
+            Expr::Load(addr) => {
+                pointer_param(self.ast, self.input, addr, self.ast.ty(id).bits()).is_some_and(void)
+            }
             Expr::FrameAddr(offset) => {
                 !void_only && self.ast.frame_object(offset).is_some_and(|object| !object.scalar)
             }
@@ -476,11 +484,12 @@ impl Printer<'_> {
         // `p + 0xff..f8` is `p - 8`.
         let mut symbol = if subtract { " - " } else { " + " };
         if let Expr::Const(imm) = self.ast.expr(offset)
-            && (-0x10000..0).contains(&(imm as i64))
+            && let imm = signed_at_width(imm, self.ast.ty(offset).bits())
+            && (-0x10000..0).contains(&imm)
         {
             symbol = if subtract { " + " } else { " - " };
             self.out.push_str(symbol);
-            text::unsigned(self.out, (imm as i64).unsigned_abs(), false);
+            text::unsigned(self.out, imm.unsigned_abs(), false);
         } else {
             self.out.push_str(symbol);
             // C adds the offset's value: an extension needs no cast, a truncation does.
@@ -526,6 +535,20 @@ impl Printer<'_> {
                 let start = self.out.len();
                 let declared = self.ast.vars[var];
                 self.var_type_of(&declared);
+                let byte = matches!(
+                    self.out[start..].trim_end(),
+                    "void *" | "char *" | "uint8_t *" | "const char *" | "const void *"
+                );
+                self.out.truncate(start);
+                byte
+            }
+            Expr::Load(addr) => {
+                let Some(pointee) = pointer_param(self.ast, self.input, addr, self.ast.ty(base).bits())
+                else {
+                    return false;
+                };
+                let start = self.out.len();
+                self.pointer_type(pointee);
                 let byte = matches!(
                     self.out[start..].trim_end(),
                     "void *" | "char *" | "uint8_t *" | "const char *" | "const void *"
@@ -616,7 +639,7 @@ impl Printer<'_> {
             // Above 64 bits the immediate is the low limb of a non-negative value.
             Want::S if bits > 64 => text::unsigned(self.out, imm, self.bitwise),
             Want::S => {
-                let value = sext64(imm, bits);
+                let value = signed_at_width(imm, bits);
                 let parens = value < 0 && ctx.prec >= P_UNARY;
                 self.open(parens);
                 text::signed(self.out, value);
@@ -762,7 +785,7 @@ impl Printer<'_> {
                 self.close(parens);
             }
             Expr::FrameAddr(offset) => self.frame_address(offset, ctx),
-            Expr::Load(addr) if bits == 64 && self.vtable_read(addr, ctx) => {}
+            Expr::Load(addr) if node.ty == self.input.func.isa().ptr_ty() && self.vtable_read(addr, ctx) => {}
             Expr::Load(addr) => self.load(addr, bits, Want::Z, ctx),
             Expr::Undef(site) => {
                 // An argument the analysis did not find written.
@@ -770,6 +793,14 @@ impl Printer<'_> {
                     match loc {
                         // A position the callee does not read: no argument is there.
                         _ if noarg => return self.out.push_str("__noarg"),
+                        crate::ParamLoc::Reg(reg)
+                            if self.input.func.isa().ptr_bits == 32
+                                && !self.input.abi.int_args.contains(&reg)
+                                && !self.input.abi.vec_args.contains(&reg) =>
+                        {
+                            self.out.push_str("__unset(");
+                            self.out.push_str(self.input.func.isa().reg_name(reg));
+                        }
                         crate::ParamLoc::Reg(_) => return self.out.push_str("__noarg"),
                         crate::ParamLoc::Stack(offset) => {
                             self.out.push_str("__unset(");
@@ -1004,7 +1035,7 @@ impl Printer<'_> {
                 // `x + 0xfff..f8` is `x - 8`.
                 let mut symbol = if op == Op::Add { " + " } else { " - " };
                 if let Expr::Const(imm) = ast.expr(b) {
-                    let value = sext64(imm, bits);
+                    let value = signed_at_width(imm, bits);
                     // Above 64 bits an immediate is never negative.
                     if (-0x10000..0).contains(&value) && (8..=64).contains(&bits) && self.repr(a) != Repr::Lit
                     {
@@ -1215,6 +1246,9 @@ impl Printer<'_> {
                 self.expr(c, want, Ctx::of(P_LOR, true));
                 self.close(parens);
             }
+            Op::X87StoreM32 => self.helper("__x87_store_m", 32, &[a, b, c]),
+            Op::X87MulM32 => self.helper("__x87_mul_m", 32, &[a, b, c]),
+            Op::X87AddM32 => self.helper("__x87_add_m", 32, &[a, b, c]),
             Op::Rol | Op::Ror => self.helper(op.name(), bits, &[a, b]),
             Op::MulHiU => self.helper("mulhi_u", bits, &[a, b]),
             Op::MulHiS => self.helper("mulhi_s", bits, &[a, b]),
@@ -1356,13 +1390,13 @@ impl Printer<'_> {
             && matches!(bits, 32 | 64)
             && self.repr(a) == Repr::Z
             && let Expr::Const(imm) = ast.expr(b)
-            && (-0x10000..0).contains(&sext64(imm, bits))
+            && (-0x10000..0).contains(&signed_at_width(imm, bits))
         {
             let parens = needs_parens(ctx, prec, Op::Nop);
             self.open(parens);
             self.expr(a, Want::Z, Ctx::of(prec, false));
             self.out.push_str(symbol);
-            text::signed(self.out, sext64(imm, bits));
+            text::signed(self.out, signed_at_width(imm, bits));
             return self.close(parens);
         }
         self.binary(symbol, prec, Op::Nop, a, b, want, ctx);
@@ -1782,7 +1816,7 @@ impl Printer<'_> {
         match (node.expr, self.repr(addr)) {
             (_, Repr::P) => self.natural(addr, Ctx::UNARY),
             _ if self.is_pointer_offset(addr) => self.pointer_arith(addr, false, Ctx::UNARY),
-            // A signed 64-bit number converts to the same address.
+            // A signed pointer-width number converts to the same address.
             (_, Repr::S) if node.ty.bits() == u32::from(self.input.func.isa().ptr_bits) => {
                 self.natural(addr, Ctx::UNARY)
             }
@@ -1831,6 +1865,16 @@ impl Printer<'_> {
         }
     }
 
+    /// An exact IA-32 word placed in a wider `__regs_t` slot, not sign- or pointer-extended.
+    pub(crate) fn reg_word(&mut self, value: ExprId) {
+        if self.repr(value) == Repr::P {
+            self.out.push_str("(uint32_t)");
+            self.expr(value, Want::Z, Ctx::UNARY);
+        } else {
+            self.expr(value, Want::Z, Ctx::NONE);
+        }
+    }
+
     // ---- calls ----
 
     /// `name(args)` of a call or tail call, without the assignment of its result.
@@ -1841,6 +1885,27 @@ impl Printer<'_> {
         self.out.push(')');
         if resolved {
             self.out.push_str(" /* virtual call, resolved: the receiver's vtable is stored above */");
+        }
+        if let Some(crate::VcallFact::StackReceiver { slot }) = effect.vcall {
+            let byte = u64::from(slot) * self.ptr_bytes();
+            self.out.push_str(" /* vtable slot +");
+            text::hex(self.out, byte);
+            self.out.push_str("; receiver at [esp] */");
+        }
+        if !resolved
+            && let Some(label) =
+                effect.direct.and_then(|target| self.input.names.call_convention(effect.va, target))
+        {
+            use std::fmt::Write as _;
+            let _ = write!(self.out, " /* {label} */");
+        }
+        if !effect.noreturn
+            && effect.writes.contains(self.input.abi.sp)
+            && !effect
+                .direct
+                .is_some_and(|target| self.input.names.call_normal_return_sp_known(effect.va, target))
+        {
+            self.out.push_str(" /* stack effect unknown */");
         }
         // The argument list is a heuristic of the analysis.
         if effect.likely {
@@ -1922,15 +1987,18 @@ impl Printer<'_> {
             if !core::mem::take(&mut first) {
                 self.out.push_str(", ");
             }
-            if !effect.from_fact && arg.reg != NO_REG {
+            if arg.register_input {
+                write_reg_comment(self.out, "in ", isa.reg_name(arg.reg));
+            } else if !effect.from_fact && arg.reg != NO_REG {
                 write_reg_comment(self.out, "", isa.reg_name(arg.reg));
             }
             // A method's object: of its class's type (the cast changes no bits).
             if leading
+                && !arg.register_input
                 && effect.from_fact
                 && let Some(name) = effect.this_cast.and_then(|c| self.input.names.class_type(c))
                 && text::is_identifier(name)
-                && self.ast.ty(arg.value).bits() == 64
+                && self.ast.ty(arg.value) == isa.ptr_ty()
             {
                 let typed = match ast.expr(arg.value) {
                     Expr::Var(var) => match ast.vars[var].class {
@@ -1975,7 +2043,10 @@ impl Printer<'_> {
             return;
         }
         for (index, out) in ast.effect_outs(effect).iter().enumerate() {
-            if effect.primary == Some(index as u32) || out.var.is_none() {
+            if effect.primary == Some(index as u32)
+                || out.var.is_none()
+                || effect.result_pair.is_some_and(|pair| pair.contains(&out.reg))
+            {
                 continue;
             }
             if !core::mem::take(&mut first) {
@@ -2011,17 +2082,21 @@ impl<'a> Printer<'a> {
         Some((var, vptr))
     }
 
-    /// `slot_addr` is `vptr + 8 * k` (or `vptr`) of a vtable pointer loaded from a class layout,
+    fn ptr_bytes(&self) -> u64 {
+        u64::from(self.input.func.isa().ptr_bits / 8)
+    }
+
+    /// `slot_addr` is `vptr + pointer_bytes * k` (or `vptr`) of a vtable pointer loaded from a class layout,
     /// slot `k` of its table: (variable, vtable pointer, k).
     fn class_slot_at(&self, slot_addr: ExprId) -> Option<(crate::VarId, crate::VptrFact<'a>, u32)> {
         let (vptr, byte) = self.slot_parts(slot_addr)?;
         let Expr::Load(addr) = self.ast.expr(vptr) else { return None };
         let (var, fact) = self.vptr_at(addr)?;
-        let slot = u32::try_from(byte / 8).ok().filter(|&k| k < fact.slots)?;
+        let slot = u32::try_from(byte / self.ptr_bytes()).ok().filter(|&k| k < fact.slots)?;
         Some((var, fact, slot))
     }
 
-    /// `vptr + byte` (or `vptr`, byte 0) of a 64-bit value, `byte` a multiple of 8.
+    /// `vptr + byte` (or `vptr`, byte 0), `byte` a multiple of pointer size.
     fn slot_parts(&self, slot_addr: ExprId) -> Option<(ExprId, u64)> {
         let ast = self.ast;
         let (vptr, byte) = match ast.expr(slot_addr) {
@@ -2031,7 +2106,9 @@ impl<'a> Printer<'a> {
             },
             _ => (slot_addr, 0),
         };
-        (ast.ty(vptr).bits() == 64 && byte % 8 == 0 && byte < 8 << 14).then_some((vptr, byte))
+        let word = self.ptr_bytes();
+        (ast.ty(vptr) == self.input.func.isa().ptr_ty() && byte % word == 0 && byte < word << 14)
+            .then_some((vptr, byte))
     }
 
     /// `p->vt->vf35` (`p->B_base.vt->vf35` for a secondary table).
@@ -2050,14 +2127,14 @@ impl<'a> Printer<'a> {
         }
     }
 
-    /// A 64-bit load of a class layout's vtable pointer (`(uint64_t)p->vt`) or of a slot of the
-    /// table it points to (`(uint64_t)p->vt->vf35`): the same bytes, read through the declared
-    /// pointer types.
+    /// A pointer-sized load of a class layout's vtable pointer or of one of its slots:
+    /// the same bytes, read through the declared pointer types.
     fn vtable_read(&mut self, addr: ExprId, ctx: Ctx) -> bool {
         let parens = ctx.prec > P_UNARY;
+        let cast = if self.ptr_bytes() == 4 { "(uint32_t)" } else { "(uint64_t)" };
         if let Some((var, fact, slot)) = self.class_slot_at(addr) {
             self.open(parens);
-            self.out.push_str("(uint64_t)");
+            self.out.push_str(cast);
             self.slot_member(var, fact, slot);
             self.close(parens);
             return true;
@@ -2065,7 +2142,7 @@ impl<'a> Printer<'a> {
         let Some((var, fact)) = self.vptr_at(addr) else { return false };
         let member = fact.member;
         self.open(parens);
-        self.out.push_str("(uint64_t)");
+        self.out.push_str(cast);
         self.var_name(var);
         self.out.push_str("->");
         self.out.push_str(member);
@@ -2078,9 +2155,10 @@ impl<'a> Printer<'a> {
     /// loaded in the call) or `VTCALL(vt, 35)` (a vtable pointer in a variable). `None` when the
     /// target does not have the shape (it prints as any indirect call).
     fn virtual_callee(&mut self, effect: &Effect, vcall: crate::VcallFact) -> Option<bool> {
+        let crate::VcallFact::RegisterReceiver { slot, resolved, table } = vcall else { return None };
         let ast = self.ast;
         let names = self.input.names;
-        if let Some(va) = vcall.resolved {
+        if let Some(va) = resolved {
             match names.function_name(va) {
                 Some(name) => self.out.push_str(name),
                 None => {
@@ -2092,18 +2170,18 @@ impl<'a> Printer<'a> {
             return Some(true);
         }
         let Expr::Load(slot_addr) = ast.expr(effect.target) else { return None };
-        if ast.ty(effect.target).bits() != 64 {
+        if ast.ty(effect.target) != self.input.func.isa().ptr_ty() {
             return None;
         }
-        if let Some((var, fact, slot)) = self.class_slot_at(slot_addr)
-            && slot == vcall.slot
+        if let Some((var, fact, field_slot)) = self.class_slot_at(slot_addr)
+            && slot == field_slot
         {
             self.slot_member(var, fact, slot);
             self.s.vcalls[0] += 1;
             return Some(false);
         }
         let (vptr, byte) = self.slot_parts(slot_addr)?;
-        if byte / 8 != u64::from(vcall.slot) {
+        if byte / self.ptr_bytes() != u64::from(slot) {
             return None;
         }
         match ast.expr(vptr) {
@@ -2113,7 +2191,7 @@ impl<'a> Printer<'a> {
             }
             Expr::Var(var) => {
                 // A vtable pointer in a variable: through the receiver's vtable type when known.
-                if let Some(table) = vcall.table
+                if let Some(table) = table
                     && let Some(name) = names.vtable_type(table).filter(|n| text::is_identifier(n))
                 {
                     self.out.push_str("((struct ");
@@ -2121,11 +2199,11 @@ impl<'a> Printer<'a> {
                     self.out.push_str(" *)");
                     self.var_name(var);
                     self.out.push_str(")->");
-                    match names.vtable_slot(table, vcall.slot).filter(|n| text::is_identifier(n)) {
-                        Some(slot) => self.out.push_str(slot),
+                    match names.vtable_slot(table, slot).filter(|n| text::is_identifier(n)) {
+                        Some(name) => self.out.push_str(name),
                         None => {
                             self.out.push_str("vf");
-                            text::dec(self.out, u64::from(vcall.slot));
+                            text::dec(self.out, u64::from(slot));
                         }
                     }
                     self.s.vcalls[0] += 1;
@@ -2137,7 +2215,7 @@ impl<'a> Printer<'a> {
             _ => return None,
         }
         self.out.push_str(", ");
-        text::dec(self.out, u64::from(vcall.slot));
+        text::dec(self.out, u64::from(slot));
         self.out.push(')');
         self.s.vcalls[1] += 1;
         Some(false)
@@ -2158,6 +2236,27 @@ fn count_in_range(ast: &crate::Ast, count: ExprId, bits: u32) -> bool {
 
 /// The field `args` (of an `add`) is the address of: a pointer variable whose structure has a
 /// field at the constant offset (the first one there), as (variable, offset, width).
+/// `Some` when a frame access names a parameter declared as a pointer.
+pub(crate) fn pointer_param(
+    ast: &crate::Ast,
+    input: &crate::EmitInput<'_>,
+    addr: ExprId,
+    bits: u32,
+) -> Option<u32> {
+    if bits != u32::from(input.func.isa().ptr_bits) {
+        return None;
+    }
+    let Expr::FrameAddr(offset) = ast.expr(addr) else { return None };
+    let object = ast.frame_object(offset)?;
+    if object.offset != offset || object.size * 8 != bits {
+        return None;
+    }
+    match input.facts.params?.get(object.param? as usize)?.ty? {
+        crate::TypeHint::Ptr { pointee } => Some(pointee.unwrap_or(u32::MAX)),
+        _ => None,
+    }
+}
+
 fn field_at(
     ast: &crate::Ast,
     input: &crate::EmitInput<'_>,

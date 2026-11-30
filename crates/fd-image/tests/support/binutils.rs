@@ -276,8 +276,13 @@ fn elf_nm(file: &Path, image: &Image) -> usize {
     checked
 }
 
+fn raw_word(image: &Image, slot: u64) -> Option<u64> {
+    if image.pointer_size() == 4 { image.read_u32(slot).map(u64::from) } else { image.read_u64(slot) }
+}
+
 fn elf_relocations(file: &Path, image: &Image) -> (usize, usize) {
     let text = tool("readelf", &["-rW"], file);
+    let digits = image.pointer_size() as usize * 2;
     let (mut relative, mut imports) = (0, 0);
     let mut in_relr = false;
     for line in text.lines() {
@@ -291,11 +296,11 @@ fn elf_relocations(file: &Path, image: &Image) -> (usize, usize) {
             // continuation line with only an address (and maybe a symbol).
             let address = match fields.as_slice() {
                 [index, _entry, address, ..] if index.ends_with(':') => parse_hex(address),
-                [address, ..] if address.len() == 16 => parse_hex(address),
+                [address, ..] if address.len() == digits => parse_hex(address),
                 _ => None,
             };
             if let Some(slot) = address {
-                let raw = image.read_u64(slot).expect("RELR slot is readable");
+                let raw = raw_word(image, slot).expect("RELR slot is readable");
                 assert_eq!(image.pointer_slot(slot), Some(raw), "{}: RELR slot {slot:#x}", file.display());
                 assert_eq!(image.read_pointer(slot), Some(raw));
                 relative += 1;
@@ -303,10 +308,14 @@ fn elf_relocations(file: &Path, image: &Image) -> (usize, usize) {
             continue;
         }
         let [offset, _info, kind, rest @ ..] = fields.as_slice() else { continue };
-        let Some(slot) = parse_hex(offset).filter(|_| offset.len() == 16) else { continue };
+        let Some(slot) = parse_hex(offset).filter(|_| offset.len() == digits) else { continue };
         match *kind {
-            "R_X86_64_RELATIVE" => {
-                let target = parse_hex(rest[0]).unwrap();
+            "R_X86_64_RELATIVE" | "R_386_RELATIVE" => {
+                let target = if *kind == "R_386_RELATIVE" {
+                    raw_word(image, slot).expect("REL implicit addend is readable")
+                } else {
+                    parse_hex(rest[0]).unwrap()
+                };
                 assert_eq!(
                     image.pointer_slot(slot),
                     Some(target),
@@ -317,14 +326,15 @@ fn elf_relocations(file: &Path, image: &Image) -> (usize, usize) {
                 assert_eq!(image.read_pointer(slot), Some(target));
                 relative += 1;
             }
-            "R_X86_64_JUMP_SLOT" | "R_X86_64_GLOB_DAT" | "R_X86_64_COPY" => {
+            "R_X86_64_JUMP_SLOT" | "R_X86_64_GLOB_DAT" | "R_X86_64_COPY" | "R_386_JUMP_SLOT"
+            | "R_386_GLOB_DAT" | "R_386_COPY" => {
                 // "<symbol value> name@VERSION + 0"
                 let name = rest.get(1).map_or("", |n| n.split('@').next().unwrap_or(n));
                 let import = image
                     .import_by_slot(slot)
                     .unwrap_or_else(|| panic!("{}: no import at slot {slot:#x} ({name})", file.display()));
                 assert_eq!(import.name, name, "{}: import at slot {slot:#x}", file.display());
-                assert_eq!(import.data_copy, *kind == "R_X86_64_COPY");
+                assert_eq!(import.data_copy, matches!(*kind, "R_X86_64_COPY" | "R_386_COPY"));
                 assert_eq!(
                     image.read_pointer(slot),
                     None,
@@ -435,6 +445,7 @@ fn elf_fdes(file: &Path, image: &Image) -> usize {
 pub fn check_pe(file: &Path, image: &Image) -> Checked {
     let mut checked = Checked::default();
     let base = image.image_base();
+    let base_reloc = if image.pointer_size() == 4 { "HIGHLOW" } else { "DIR64" };
     let text = tool("objdump", &["-p"], file);
 
     let field =
@@ -505,7 +516,9 @@ pub fn check_pe(file: &Path, image: &Image) -> Checked {
             }
         }
         // "\treloc    0 offset    0 [120000] DIR64"
-        if let ["reloc", _, "offset", _, rva, "DIR64"] = fields.as_slice() {
+        if let ["reloc", _, "offset", _, rva, kind] = fields.as_slice()
+            && *kind == base_reloc
+        {
             relocs.push(base + parse_hex(rva.trim_matches(['[', ']'])).unwrap());
         }
     }
@@ -548,12 +561,12 @@ pub fn check_pe(file: &Path, image: &Image) -> Checked {
 
     let actual: Vec<_> = image.pointer_slots().iter().map(|p| p.slot).collect();
     relocs.sort_unstable();
-    assert_same("DIR64 base relocations", file, &relocs, &actual);
+    assert_same(base_reloc, file, &relocs, &actual);
     for slot in relocs.iter().step_by((relocs.len() / 2000).max(1)) {
         // An import slot (a delay-load IAT entry is also relocated) has no static value.
-        let expected = if image.import_by_slot(*slot).is_some() { None } else { image.read_u64(*slot) };
+        let expected = if image.import_by_slot(*slot).is_some() { None } else { raw_word(image, *slot) };
         assert_eq!(image.read_pointer(*slot), expected);
-        assert_eq!(image.pointer_slot(*slot), image.read_u64(*slot));
+        assert_eq!(image.pointer_slot(*slot), raw_word(image, *slot));
     }
     checked.pe_relocs = relocs.len();
 

@@ -8,7 +8,7 @@
 //!    (TLS templates, loader metadata) and PE `.00cfg` (control-flow-guard pointers the loader
 //!    patches);
 //! 3. no import or ifunc slot overlaps it (their value exists only at run time);
-//! 4. a pointer slot overlapping it is exactly the range, 8 bytes: the value is the slot's target
+//! 4. a pointer slot overlapping it is exactly the range, one pointer word: the value is the slot's target
 //!    at the preferred base (the raw bytes of an ELF `RELA` slot are unspecified); any other
 //!    overlap refuses;
 //! 5. in a `RELRO` mapping (written by the loader while relocating) only case 4 qualifies: the
@@ -40,15 +40,16 @@ impl View<'_> {
         {
             return false;
         }
-        // An 8-byte slot overlaps the range when it starts in `[va - 7, end)`.
-        let lo = va.saturating_sub(7);
+        // A pointer slot overlaps the range if it starts less than a word before it, or inside it.
+        let word = self.pointer_size();
+        let lo = va.saturating_sub(word - 1);
         if !self.runtime_slots_in(lo, end).is_empty() {
             return false;
         }
         match self.slots_in(lo, end) {
             [] => !perm.contains(fd_image::Perm::RELRO),
-            [slot] if slot.slot == va && len == 8 => {
-                out.copy_from_slice(&slot.target.to_le_bytes());
+            [slot] if slot.slot == va && len == word => {
+                out.copy_from_slice(&slot.target.to_le_bytes()[..word as usize]);
                 true
             }
             _ => false,

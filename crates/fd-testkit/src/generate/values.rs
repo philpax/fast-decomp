@@ -268,7 +268,27 @@ fn f64_to_f80(bits: u64) -> [u8; 10] {
     out
 }
 
-/// A random initial CPU state. RIP, RSP and the segment bases are left at zero for the caller
+fn random_gprs_and_flags(state: &mut CpuState, rng: &mut Rng, gpr_count: usize) {
+    for i in 0..gpr_count {
+        state.gpr[i] =
+            if i > 0 && rng.chance(1, 8) { state.gpr[rng.below(i as u64) as usize] } else { gpr_value(rng) };
+    }
+    state.rflags = rng.next_u64() & flag::STATUS;
+    if rng.chance(1, 8) {
+        state.rflags |= flag::DF;
+    }
+}
+
+pub(super) fn random_state_ia32(rng: &mut Rng) -> CpuState {
+    let mut state = CpuState::default();
+    random_gprs_and_flags(&mut state, rng, 8);
+    for reg in &mut state.gpr[..8] {
+        *reg &= u64::from(u32::MAX);
+    }
+    state
+}
+
+/// A random initial 64-bit CPU state. RIP, RSP and the segment bases are left for the caller
 /// (the scenario builder) to set.
 ///
 /// - General registers: edge values, small numbers, random bits of random width; now and then two
@@ -281,14 +301,7 @@ fn f64_to_f80(bits: u64) -> [u8; 10] {
 ///   valid registers holding doubles, with a random top of stack. Default control word.
 pub fn random_state(rng: &mut Rng, vary_mxcsr: bool) -> CpuState {
     let mut s = CpuState::default();
-    for i in 0..16 {
-        s.gpr[i] =
-            if i > 0 && rng.chance(1, 8) { s.gpr[rng.below(i as u64) as usize] } else { gpr_value(rng) };
-    }
-    s.rflags = rng.next_u64() & flag::STATUS;
-    if rng.chance(1, 8) {
-        s.rflags |= flag::DF;
-    }
+    random_gprs_and_flags(&mut s, rng, 16);
     for i in 0..16 {
         s.xmm[i] = vector_value(rng);
         s.ymm_hi[i] = vector_value(rng);

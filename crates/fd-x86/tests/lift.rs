@@ -7,13 +7,15 @@ use std::cell::RefCell;
 
 use fd_core::{BlockEnd, CallSite, DiagCode, EdgeKind, EntryEncoding, FuncGraph, FuncGraphBuilder, Va};
 use fd_ir::{
-    EventKind, Function, HashOracle, Interp, Memory, Op, RegId, RegSet, RegState, Trace, TrapKind, Ty, Value,
+    EventKind, Function, HashOracle, Interp, Memory, Op, RegId, RegSet, RegState, Trace, TrapKind, Ty,
+    UndefReason, Value,
 };
 use fd_testkit::Rng;
 use fd_testkit::iced_x86::{Decoder, DecoderOptions, Instruction};
 use fd_x86::regs::*;
 use fd_x86::{
-    CallResolver, CallSpec, CodeSlice, ISA, LiftOptions, LiftScratch, LiftStats, SYSV, WIN64, lift, lift_with,
+    CallResolver, CallSpec, CodeSlice, ISA, ISA32, LiftOptions, LiftScratch, LiftStats, Mode, SYSV, SYSV32,
+    WIN32, WIN64, lift, lift_mode, lift_with,
 };
 
 const BASE: u64 = 0x40_1000;
@@ -332,7 +334,13 @@ impl CallResolver for OneCallee {
     fn resolve(&self, site: Va, target: Option<Va>, tail: bool) -> Option<CallSpec<'_>> {
         self.asked.borrow_mut().push((site, target, tail));
         let (reads, writes, clobbers, noreturn) = (&self.reads, self.writes, self.clobbers, self.noreturn);
-        (target == Some(self.callee)).then_some(CallSpec { reads, writes, clobbers, noreturn })
+        (target == Some(self.callee)).then_some(CallSpec {
+            reads,
+            writes,
+            clobbers,
+            noreturn,
+            normal_return: None,
+        })
     }
 }
 
@@ -806,11 +814,21 @@ fn graphs_that_disagree_with_the_bytes() {
 /// instruction as it is emitted. `FD_FUZZ_ROUNDS` sets the number of byte strings.
 #[test]
 fn random_bytes_lift_to_valid_ir() {
+    random_bytes_verify(Mode::Long);
+}
+
+#[test]
+fn ia32_random_bytes_lift_to_valid_ir() {
+    random_bytes_verify(Mode::Ia32);
+}
+
+fn random_bytes_verify(mode: Mode) {
     let mut rng = Rng::new(0xBAD_C0DE);
     let mut sweep = common::sweep::Sweep::new();
     let mut graph = FuncGraph::new();
-    let mut func = Function::new(&ISA);
+    let mut func = Function::new(mode.isa());
     let mut scratch = LiftScratch::new();
+    let options = LiftOptions::default();
     let (mut functions, mut instructions, mut unknown) = (0, 0u64, 0u64);
     let rounds: usize = std::env::var("FD_FUZZ_ROUNDS").ok().and_then(|v| v.parse().ok()).unwrap_or(4000);
     for round in 0..rounds {
@@ -823,11 +841,24 @@ fn random_bytes_lift_to_valid_ir() {
                     rng.pick(&[0x48, 0x0F, 0x66, 0x89, 0x8B, 0xE8, 0x74, 0xEB, 0xC3, 0xF3, 0xC5, 0x01, 0xFF]);
             }
         }
-        if sweep.build(BASE, &bytes, &mut graph).is_none() {
+        if sweep.build_in_mode(u32::from(mode.isa().ptr_bits), BASE, &bytes, &mut graph).is_none() {
             continue;
         }
-        let abi = if round % 3 == 0 { &WIN64 } else { &SYSV };
-        let stats = lift(&graph, &CodeSlice { base: Va(BASE), bytes: &bytes }, abi, &mut func, &mut scratch);
+        let abi = match (mode, round % 3 == 0) {
+            (Mode::Ia32, true) => &WIN32,
+            (Mode::Ia32, false) => &SYSV32,
+            (Mode::Long, true) => &WIN64,
+            (Mode::Long, false) => &SYSV,
+        };
+        let stats = lift_mode(
+            mode,
+            &graph,
+            &CodeSlice { base: Va(BASE), bytes: &bytes },
+            abi,
+            &options,
+            &mut func,
+            &mut scratch,
+        );
         if let Err(violations) = fd_ir::verify(&func) {
             panic!("{bytes:02x?}\n{}\n{}", violations[0], text(&func));
         }
@@ -836,11 +867,384 @@ fn random_bytes_lift_to_valid_ir() {
         unknown += u64::from(stats.unknown);
         // Truncated code must be reported, not read past.
         let cut = bytes.len() / 2;
-        lift(&graph, &CodeSlice { base: Va(BASE), bytes: &bytes[..cut] }, abi, &mut func, &mut scratch);
+        lift_mode(
+            mode,
+            &graph,
+            &CodeSlice { base: Va(BASE), bytes: &bytes[..cut] },
+            abi,
+            &options,
+            &mut func,
+            &mut scratch,
+        );
         assert!(fd_ir::verify(&func).is_ok());
     }
     println!("{functions} random functions, {instructions} instructions, {unknown} unknown");
     assert!(functions > 3000 && instructions > 20_000);
+}
+
+fn lift32(bytes: &[u8], abi: &fd_ir::AbiDesc, options: &LiftOptions) -> Lifted {
+    let mut graph = FuncGraph::new();
+    common::sweep::Sweep::new().build_in_mode(32, BASE, bytes, &mut graph).expect("decode fixture");
+    let mut func = Function::new(&ISA32);
+    let mut scratch = LiftScratch::new();
+    let stats = lift_mode(
+        Mode::Ia32,
+        &graph,
+        &CodeSlice { base: Va(BASE), bytes },
+        abi,
+        options,
+        &mut func,
+        &mut scratch,
+    );
+    assert!(fd_ir::verify(&func).is_ok(), "{}", text(&func));
+    assert!(!scratch.diagnostics.iter().any(|d| d.code == DiagCode::GraphMismatch));
+    Lifted { func, scratch, stats }
+}
+
+#[test]
+fn ia32_pusha_popa_order_and_wrap_stack_accesses() {
+    for (bytes, width) in [(&[0x60, 0x61, 0xcc][..], 4u32), (&[0x66, 0x60, 0x66, 0x61, 0xcc], 2)] {
+        let lifted = lift32(bytes, &SYSV32, &LiftOptions { all_flags: true, ..LiftOptions::default() });
+        assert_eq!((lifted.stats.machine_insts, lifted.stats.exact), (3, 3));
+        // Exercise both sides of the wrap; the native harness cannot map page zero.
+        let sp = 2 * width;
+        let mut regs = RegState::random(&ISA32, 1);
+        regs.set_u64(RSP, u64::from(sp));
+        let mut memory = Memory::new(1);
+        memory.record_accesses(true);
+        let (trace, after) = run(&lifted.func, &regs, &mut memory);
+        assert_eq!(trace.end(), Some(&EventKind::Trap(TrapKind::Breakpoint)));
+        assert_eq!(after, regs.as_slice());
+
+        let slot_addr = |slot| u64::from(sp.wrapping_sub(slot * width));
+        let expected = (1..=8)
+            .map(|slot| (slot_addr(slot), width, true))
+            // Slot 5 in push order holds the original stack pointer; POPA must not load it.
+            .chain((1..=8).rev().filter(|&slot| slot != 5).map(|slot| (slot_addr(slot), width, false)))
+            .collect::<Vec<_>>();
+        let accesses = memory.accesses().iter().map(|a| (a.addr, a.len, a.write)).collect::<Vec<_>>();
+        assert_eq!(accesses, expected);
+    }
+}
+
+#[test]
+fn long_mode_lift_rejects_pusha_popa() {
+    for bytes in [&[0x60][..], &[0x61], &[0x66, 0x60], &[0x66, 0x61]] {
+        let mut b = FuncGraphBuilder::new();
+        let mut graph = FuncGraph::new();
+        b.begin(Va(BASE));
+        b.block(Va(BASE), Va(BASE + bytes.len() as u64), BlockEnd::Unknown);
+        b.finish(&mut graph).unwrap();
+        let lifted = lift_graph(&graph, bytes);
+        assert_eq!(lifted.stats.machine_insts, 0, "{bytes:02x?}");
+        assert_eq!(lifted.scratch.diagnostics[0].code, DiagCode::InvalidInstruction);
+        assert_eq!(count(&lifted.func, Op::Load) + count(&lifted.func, Op::Store), 0);
+    }
+}
+
+#[test]
+fn ia32_frame_subregisters_and_wrapping_addresses() {
+    // push ebp; mov ebp,esp; mov eax,[ebp+8]; inc eax; mov ah,0x42;
+    // movzx edx,byte [ecx+2]; or eax,edx; leave; ret 4
+    let bytes = [
+        0x55, 0x89, 0xe5, 0x8b, 0x45, 8, 0x40, 0xb4, 0x42, 0x0f, 0xb6, 0x51, 2, 0x09, 0xd0, 0xc9, 0xc2, 4, 0,
+    ];
+    let lifted = lift32(&bytes, &WIN32, &LiftOptions::default());
+    assert_eq!(lifted.stats.unknown, 0);
+    let func = &lifted.func;
+    let ret = func.terminator(func.entry()).unwrap();
+    assert_eq!(func.op(ret), Op::Return);
+    let site = func.inst(ret).site();
+    assert_eq!(func.site(site).return_pop, 4);
+    assert_eq!(
+        func.site_reads(site),
+        &[RAX, RDX, RBX, RBP, RSI, RDI, RSP, FPR0, FPR1, FPR2, FPR3, FPR4, FPR5, FPR6, FPR7, FPSW, FPTW]
+    );
+    let ir = text(func);
+    assert_eq!(text(&fd_ir::parse(&ir, &ISA32).unwrap()), ir);
+    let mut regs = RegState::zeroed(&ISA32);
+    regs.set(RSP, Value::new(Ty::I32, 0x8000));
+    regs.set(RBP, Value::new(Ty::I32, 0x1234));
+    regs.set(RCX, Value::new(Ty::I32, 0xffff_ffff));
+    let mut memory = Memory::new(1);
+    memory.write(0x8004, &0x1234_5600u32.to_le_bytes());
+    memory.write(1, &[0x08]);
+    let (trace, after) = run(&lifted.func, &regs, &mut memory);
+    assert!(matches!(trace.end(), Some(EventKind::Return { .. })));
+    for (reg, n) in [(RAX, 0x1234_4209), (RSP, 0x8008), (RBP, 0x1234)] {
+        assert_eq!(after[reg.index()], Value::new(Ty::I32, n));
+    }
+}
+
+#[test]
+fn ia32_pic_call_next_and_thunk_preserve_flags() {
+    // call next; pop edx; xor eax,eax; call thunk; jne bad; mov eax,ebx; ret;
+    // bad: int3; thunk: mov ebx,[esp]; ret
+    let bytes = [
+        0xe8, 0, 0, 0, 0, 0x5a, 0x31, 0xc0, 0xe8, 6, 0, 0, 0, 0x75, 3, 0x89, 0xd8, 0xc3, 0xcc, 0x8b, 0x1c,
+        0x24, 0xc3,
+    ];
+    let lifted = lift32(&bytes, &SYSV32, &LiftOptions::default());
+    assert_eq!(count(&lifted.func, Op::Call), 0);
+    let mut regs = RegState::zeroed(&ISA32);
+    regs.set(RSP, Value::new(Ty::I32, 0x8000));
+    let (trace, after) = run(&lifted.func, &regs, &mut Memory::new(1));
+    assert!(matches!(trace.end(), Some(EventKind::Return { .. })));
+    for (reg, n) in [(RAX, BASE + 13), (RDX, BASE + 5), (RSP, 0x8004)] {
+        assert_eq!(after[reg.index()], Value::new(Ty::I32, n));
+    }
+}
+
+#[test]
+fn ia32_indirect_call_tracks_known_or_unknown_cleanup() {
+    struct Cleanup;
+    impl CallResolver for Cleanup {
+        fn resolve(&self, _: Va, _: Option<Va>, _: bool) -> Option<CallSpec<'_>> {
+            None
+        }
+        fn stack_cleanup(&self, _: Va, _: Option<Va>) -> Option<u16> {
+            Some(8)
+        }
+    }
+    // push 99; push 8; push 7; call [0x2000]; mov eax,[esp]; add esp,4; ret
+    let bytes = [0x6a, 99, 0x6a, 8, 0x6a, 7, 0xff, 0x15, 0, 0x20, 0, 0, 0x8b, 4, 0x24, 0x83, 0xc4, 4, 0xc3];
+    let lifted = lift32(&bytes, &WIN32, &LiftOptions { resolver: Some(&Cleanup), ..LiftOptions::default() });
+    let mut regs = RegState::zeroed(&ISA32);
+    regs.set(RSP, Value::new(Ty::I32, 0x8000));
+    let mut memory = Memory::new(1);
+    memory.write(0x2000, &0x4000u32.to_le_bytes());
+    let (_, after) = run(&lifted.func, &regs, &mut memory);
+    assert_eq!(after[RAX.index()], Value::new(Ty::I32, 99));
+    assert_eq!(after[RSP.index()], Value::new(Ty::I32, 0x8004));
+
+    let unknown = lift32(&bytes, &WIN32, &LiftOptions::default());
+    let call =
+        unknown.func.block_insts(unknown.func.entry()).find(|&i| unknown.func.op(i) == Op::Call).unwrap();
+    let site = unknown.func.inst(call).site();
+    assert_eq!(unknown.func.site_reads(site), [RCX, RDX, RSP]);
+    assert!(unknown.func.site(site).writes.contains(RSP));
+    assert_eq!(unknown.scratch.diagnostics[0].code, DiagCode::UnprovenStack);
+}
+
+#[test]
+fn ia32_uses_address_size_independently_of_data_width() {
+    // movq xmm0,[eax]; movq [ecx],xmm0; addr16 mov ax,[bx+si]; ret
+    let bytes = [0xf3, 0x0f, 0x7e, 0x00, 0x66, 0x0f, 0xd6, 0x01, 0x67, 0x66, 0x8b, 0x00, 0xc3];
+    let lifted = lift32(&bytes, &SYSV32, &LiftOptions::default());
+    assert_eq!(lifted.stats.unknown, 0);
+    let mut regs = RegState::zeroed(&ISA32);
+    for (reg, n) in [(RAX, 0x1200_0000), (RCX, 0x2000), (RBX, 0x1000_ffff), (RSI, 0x2000_0002)] {
+        regs.set(reg, Value::new(Ty::I32, n));
+    }
+    let mut memory = Memory::new(1);
+    let word = 0xfedc_ba98_7654_3210u64;
+    memory.write(0x1200_0000, &word.to_le_bytes());
+    memory.write(1, &[0xef, 0xbe]);
+    let (_, after) = run(&lifted.func, &regs, &mut memory);
+    assert_eq!(memory.load(0x2000, Ty::I64), Value::new(Ty::I64, word));
+    assert_eq!(after[RAX.index()], Value::new(Ty::I32, 0x1200_beef));
+}
+
+#[test]
+fn ia32_fnstcw_and_fnstsw_ax_only_write_their_destinations() {
+    // fnstcw [esp+12]; fnstsw ax; int3
+    let bytes = [0xd9, 0x7c, 0x24, 12, 0xdf, 0xe0, 0xcc];
+    let lifted = lift32(&bytes, &SYSV32, &LiftOptions { all_flags: true, ..LiftOptions::default() });
+    assert_eq!(lifted.stats.unknown, 0);
+    let func = &lifted.func;
+    assert_eq!(count(func, Op::Load), 0);
+    let writes: Vec<_> = func
+        .blocks()
+        .flat_map(|b| func.block_insts(b))
+        .filter(|&i| func.op(i) == Op::SetReg)
+        .map(|i| (func.inst_va(i), func.inst(i).reg()))
+        .collect();
+    assert_eq!(writes, [(Va(BASE + 4), RAX)]);
+
+    let mut regs = RegState::random(&ISA32, 1);
+    for (reg, value) in [(RSP, 0x8000), (RAX, 0xface_1234), (FPCW, 0x0a7f), (FPSW, 0x6d00)] {
+        regs.set_u64(reg, value);
+    }
+    let (trace, after) = run(func, &regs, &mut Memory::new(1));
+    assert_eq!(trace.end(), Some(&EventKind::Trap(TrapKind::Breakpoint)));
+    let effects: Vec<_> = trace.events.iter().filter(|e| !e.kind.is_end()).collect();
+    assert_eq!(effects.len(), 1);
+    assert_eq!(effects[0].va, Va(BASE));
+    assert_eq!(effects[0].kind, EventKind::Store { addr: 0x800c, value: Value::new(Ty::I16, 0x0a7f) });
+    // Compare the raw interpreter registers, not V1's CpuState adapter (which copies input x87).
+    regs.set_u64(RAX, 0xface_6d00);
+    assert_eq!(after, regs.as_slice());
+}
+
+#[test]
+fn ia32_wait_precedes_fnstsw_and_faults_at_its_own_address() {
+    // nop; wait; fnstsw ax; int3
+    let lifted = lift32(&[0x90, 0x9b, 0xdf, 0xe0, 0xcc], &SYSV32, &LiftOptions::default());
+    assert_eq!(lifted.stats.unknown, 0);
+    let ir = text(&lifted.func);
+    assert!(ir.contains("trapif.mf "), "{ir}");
+    assert_eq!(text(&fd_ir::parse(&ir, &ISA32).unwrap()), ir);
+
+    let mut regs = RegState::zeroed(&ISA32);
+    regs.set_u64(RAX, 0xface_1234);
+    regs.set_u64(FPCW, 0x037e);
+    regs.set_u64(FPSW, 0x8d81);
+    let (trace, after) = run(&lifted.func, &regs, &mut Memory::new(1));
+    let fault = trace.events.last().unwrap();
+    assert_eq!((fault.va, fault.kind), (Va(BASE + 1), EventKind::Trap(TrapKind::X87FloatingPoint)));
+    assert_eq!(after, regs.as_slice());
+
+    regs.set_u64(FPCW, 0x037f);
+    regs.set_u64(FPSW, 0x0d01); // The same sticky flag, now masked.
+    let (trace, after) = run(&lifted.func, &regs, &mut Memory::new(1));
+    assert_eq!(trace.end(), Some(&EventKind::Trap(TrapKind::Breakpoint)));
+    let sw = after[FPSW.index()].low_u64();
+    assert_eq!(sw & !0x4700, 0x0d01 & !0x4700);
+    assert_eq!(after[RAX.index()].low_u64(), 0xface_0000 | sw);
+}
+
+#[test]
+fn ia32_x87_scope_leaves_other_forms_and_long_mode_opaque() {
+    // fstcw [eax]; fstsw ax; fnstsw [eax]; fldcw [eax]; fld m32; fld m64; fld st(0);
+    // fld1; fldz; fldpi; fstp st(0); fstp st(1); fstp m32; fstp m64; fstp m80;
+    // documented fxch st(1); alternate DD/DF fxch; four compare-to-EFLAGS forms;
+    // fcom m32; fucom st(1); fcompp; fcom st(1); fcomp st(1); fcomp m32; fcom m64;
+    // alternate DC/DE fcom/fcomp; fucompp; int3
+    let bytes = [
+        0x9b, 0xd9, 0x38, 0x9b, 0xdf, 0xe0, 0xdd, 0x38, 0xd9, 0x28, 0xd9, 0x00, 0xdd, 0x00, 0xd9, 0xc0, 0xd9,
+        0xe8, 0xd9, 0xee, 0xd9, 0xeb, 0xdd, 0xd8, 0xdd, 0xd9, 0xd9, 0x18, 0xdd, 0x18, 0xdb, 0x38, 0xd9, 0xc9,
+        0xdd, 0xc9, 0xdf, 0xc9, 0xdf, 0xf1, 0xdb, 0xf1, 0xdb, 0xe9, 0xdf, 0xe9, 0xd8, 0x10, 0xdd, 0xe1, 0xde,
+        0xd9, 0xd8, 0xd1, 0xd8, 0xd9, 0xd8, 0x18, 0xdc, 0x10, 0xdc, 0xd1, 0xdc, 0xd9, 0xde, 0xd1, 0xda, 0xe9,
+        0xcc,
+    ];
+    let ia32 = lift32(&bytes, &SYSV32, &LiftOptions::default());
+    let unknown_addresses = |func: &Function| {
+        func.blocks()
+            .flat_map(|b| func.block_insts(b))
+            .filter(|&i| func.op(i) == Op::Unknown)
+            .map(|i| func.inst_va(i).0 - BASE)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(unknown_addresses(&ia32.func), [6, 8, 20, 24, 28, 30, 34, 36, 48, 56, 58, 60, 62, 64, 66]);
+
+    let mut graph = FuncGraph::new();
+    common::sweep::Sweep::new().build_in_mode(64, BASE, &bytes, &mut graph).expect("decode fixture");
+    let long = lift_graph(&graph, &bytes);
+    assert_eq!(
+        unknown_addresses(&long.func),
+        [
+            0, 1, 3, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30, 32, 34, 36, 38, 40, 42, 44, 46, 48,
+            50, 52, 54, 56, 58, 60, 62, 64, 66
+        ]
+    );
+}
+
+#[test]
+fn ia32_fcom_status_forms_only_write_status_and_popped_tags() {
+    for (bytes, pop, memory) in [
+        (&[0xd8, 0xd1, 0xcc][..], false, false),
+        (&[0xd8, 0xd9, 0xcc], true, false),
+        (&[0xd8, 0x54, 0x24, 0x04, 0xcc], false, true),
+    ] {
+        let lifted = lift32(bytes, &SYSV32, &LiftOptions::default());
+        let func = &lifted.func;
+        assert_eq!(lifted.stats.unknown, 0);
+        assert_eq!(count(func, Op::Load), usize::from(memory));
+        assert_eq!(count(func, Op::Store), 0);
+        let mut writes = Vec::new();
+        for inst in func.blocks().flat_map(|b| func.block_insts(b)) {
+            match func.op(inst) {
+                Op::SetReg => writes.push(func.inst(inst).reg()),
+                // The three condition bits are explicitly undefined for a newly deferred exception.
+                Op::Undef => {
+                    assert_eq!((func.ty(inst), func.inst(inst).undef_reason()), (Ty::I1, UndefReason::Flag))
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(count(func, Op::Undef), 3);
+        assert_eq!(writes.as_slice(), if pop { &[FPTW, FPSW][..] } else { &[FPSW] });
+    }
+}
+
+#[test]
+fn ia32_fldz_fld1_and_fstp_st0_do_not_access_memory() {
+    let bytes = [0xd9, 0xee, 0xd9, 0xe8, 0xdd, 0xd8, 0xcc]; // fldz; fld1; fstp st(0); int3
+    let lifted = lift32(&bytes, &SYSV32, &LiftOptions::default());
+    assert_eq!(lifted.stats.unknown, 0);
+    assert_eq!(count(&lifted.func, Op::Load), 0);
+    assert_eq!(count(&lifted.func, Op::Store), 0);
+}
+
+#[test]
+fn ia32_fabs_and_fchs_do_not_access_memory_and_stay_opaque_in_long_mode() {
+    let bytes = [0xd9, 0xe1, 0xd9, 0xe0, 0xcc]; // fabs; fchs; int3
+    let ia32 = lift32(&bytes, &SYSV32, &LiftOptions::default());
+    assert_eq!(ia32.stats.unknown, 0);
+    assert_eq!(count(&ia32.func, Op::Load), 0);
+    assert_eq!(count(&ia32.func, Op::Store), 0);
+
+    let mut graph = FuncGraph::new();
+    common::sweep::Sweep::new().build_in_mode(64, BASE, &bytes, &mut graph).expect("decode fixture");
+    let long = lift_graph(&graph, &bytes);
+    assert_eq!(long.stats.unknown, 2);
+}
+
+#[test]
+fn ia32_fld_sti_and_fxch_sti_do_not_access_memory() {
+    let bytes = [0xd9, 0xc0, 0xd9, 0xc7, 0xd9, 0xc8, 0xd9, 0xcf, 0xcc]; // fld st(0), st(7); fxch st(0), st(7); int3
+    let lifted = lift32(&bytes, &SYSV32, &LiftOptions::default());
+    assert_eq!(lifted.stats.unknown, 0);
+    assert_eq!(count(&lifted.func, Op::Load), 0);
+    assert_eq!(count(&lifted.func, Op::Store), 0);
+    assert_eq!(count(&lifted.func, Op::TrapIf), 4);
+}
+
+#[test]
+fn ia32_fcomip_carry_reaches_branch_after_fstp_without_memory_or_calls() {
+    // fcomip st,st(1); fstp st(0); jb less; mov al,0; int3; less: mov al,1; int3
+    let bytes = [0xdf, 0xf1, 0xdd, 0xd8, 0x72, 0x03, 0xb0, 0, 0xcc, 0xb0, 1, 0xcc];
+    let lifted = lift32(&bytes, &SYSV32, &LiftOptions::default());
+    let func = &lifted.func;
+    assert_eq!(lifted.stats.unknown, 0);
+    assert_eq!(count(func, Op::Load) + count(func, Op::Store) + count(func, Op::Call), 0);
+    for (a, b, below) in [(0, 1, 1), (1, 0, 0)] {
+        let mut regs = RegState::zeroed(&ISA32);
+        regs.set_u64(FPCW, 0x037f);
+        regs.set_u64(FPSW, 7 << 11);
+        regs.set_u64(FPTW, 0x3ffc); // Physical slots 7 and 0 are occupied.
+        regs.set_u64(CF, 1 - below);
+        for (reg, low_bit) in [(FPR7, a), (FPR0, b)] {
+            let normal = (0x3fffu128 << 64) | (1 << 63) | low_bit;
+            regs.set(reg, Value::from_u128(Ty::bits_of(80), normal));
+        }
+        let (trace, after) = run(func, &regs, &mut Memory::new(1));
+        assert_eq!(trace.end(), Some(&EventKind::Trap(TrapKind::Breakpoint)));
+        assert_eq!(after[RAX.index()].low_u64(), below);
+        assert_eq!(after[FPTW.index()].low_u64(), 0xffff);
+        assert_eq!((after[FPSW.index()].low_u64() >> 11) & 7, 1);
+    }
+}
+
+#[test]
+fn ia32_string_prefixes_and_unsupported_x87() {
+    // fs addr16 rep movsw; fldpi; ret
+    let bytes = [0x64, 0x67, 0xf3, 0x66, 0xa5, 0xd9, 0xeb, 0xc3];
+    let lifted = lift32(&bytes, &SYSV32, &LiftOptions::default());
+    assert_eq!(lifted.stats.unknown, 1);
+    let mut regs = RegState::zeroed(&ISA32);
+    for (reg, n) in [(RSI, 0xaaaa_fffe), (RDI, 0xbbbb_0002), (RCX, 0xcccc_0002), (FS_BASE, 0x40000)] {
+        regs.set(reg, Value::new(Ty::I32, n));
+    }
+    let mut memory = Memory::new(1);
+    memory.write(0x4fffe, &[1, 2]);
+    memory.write(0x40000, &[3, 4]);
+    let (trace, after) = run(&lifted.func, &regs, &mut memory);
+    assert!(matches!(trace.end(), Some(EventKind::Return { .. })));
+    assert_eq!(memory.load(2, Ty::I32), Value::new(Ty::I32, 0x0403_0201));
+    for (reg, n) in [(RSI, 0xaaaa_0002), (RDI, 0xbbbb_0006), (RCX, 0xcccc_0000)] {
+        assert_eq!(after[reg.index()], Value::new(Ty::I32, n));
+    }
 }
 
 /// Instructions the test harness cannot execute natively (their result depends on the host):

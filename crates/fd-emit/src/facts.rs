@@ -5,7 +5,7 @@
 //! addresses. `docs/internals/EMIT.md` documents every field.
 
 use fd_core::Va;
-use fd_ir::{Inst, RegId};
+use fd_ir::{Inst, RegId, RegSet};
 
 /// A type the analysis proposes for a value, a parameter or a result. The IR gives the width;
 /// a hint whose width disagrees with the value it is attached to is ignored.
@@ -58,15 +58,18 @@ pub struct VptrFact<'a> {
 
 /// A call through a vtable slot (CLASSES.md part 2), as the analysis recognised it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct VcallFact {
-    /// The slot number (the target is `load(load(object + offset) + 8 * slot)`).
-    pub slot: u32,
-    /// The receiver's dynamic type is proven at the call (its vtable pointer was stored just
-    /// before): the one function the slot holds. The call prints as a call of it, marked.
-    pub resolved: Option<Va>,
-    /// The vtable type of the receiver's class (an id for `Names::vtable_type`), when known:
-    /// a vtable pointer held in a variable prints `((struct Derived_vtbl *)v3)->vf2(..)`.
-    pub table: Option<u32>,
+pub enum VcallFact {
+    RegisterReceiver {
+        /// The slot index in pointer-sized units.
+        slot: u32,
+        /// The one function the slot holds, when the receiver's dynamic type is proven.
+        resolved: Option<Va>,
+        /// The vtable type of the receiver's class (an id for `Names::vtable_type`), when known.
+        table: Option<u32>,
+    },
+    /// PE32: the object supplying the vptr is at pre-call ESP. Keep the indirect operand
+    /// unchanged and label its slot; this does not bind a target or prototype.
+    StackReceiver { slot: u32 },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -130,16 +133,16 @@ pub struct CallFact<'a> {
     /// that dominates the call (a stack argument).
     pub args: &'a [Inst],
     /// The registers that carry results, the primary one first. A `CallDef` of another register
-    /// that is used still prints, as an explicit output.
+    /// that is used still prints, as an explicit output. An IA-32 pair names both registers
+    /// in ABI order, even when only one word is used.
     pub results: &'a [RegId],
     pub likely: bool,
     /// The callee's parameter list is incomplete ("at least these"): it may read argument
     /// registers the list leaves out, which the text does not print. Not marked in the text;
     /// the likely-facts check treats the list as a decision (`check::check_likely`).
     pub open: bool,
-    /// Arguments without a value: a register position the callee does not read (printed
-    /// `__noarg`), or a stack argument whose store was not found (`__unset(stack_10)`); each is
-    /// inserted into the printed list at its position.
+    /// Arguments without an SSA value: loads taken at the call, unused positions (`__noarg`),
+    /// or unknown positions (`__unset(stack_10)`). Inserted into the printed list at their positions.
     pub unset: &'a [UnsetArg],
     /// Prepared stack-argument stores whose values `args` passes and that nothing else reads:
     /// the text leaves them out (the argument list says it).
@@ -155,8 +158,7 @@ pub struct CallFact<'a> {
     /// parameter's width, or the low part a likely list's call site wrote): printed alike, a
     /// decision the likely-facts check takes back (`is_decision`).
     pub narrow_likely: &'a [(RegId, u16)],
-    /// The call is a virtual call: printed through the receiver's class (`p->vt->vf35(..)`),
-    /// generically (`VCALL(p, 35)(..)`), or, resolved, as a call of the method.
+    /// Virtual dispatch evidence, for rewriting the callee expression or labeling the slot.
     pub vcall: Option<VcallFact>,
     /// The callee is a method or structor whose first parameter is a pointer to this class
     /// (`Names::class_type`): a first argument of another type prints with a cast to it
@@ -172,7 +174,16 @@ impl CallFact<'_> {
     }
 }
 
-/// An argument whose value the analysis did not find.
+/// An argument loaded at the call instead of using an SSA value.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum StackArgLoad {
+    /// A frame object (or incoming parameter), at an entry-relative offset.
+    Frame { offset: i64, size: u32 },
+    /// An IA-32 word at an offset from the call's ESP snapshot.
+    CallSpWord { offset: i64 },
+}
+
+/// An argument without an SSA value in the call fact.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct UnsetArg {
     /// Its position in the printed argument list (counting the `args` before it).
@@ -181,10 +192,7 @@ pub struct UnsetArg {
     /// A stack position the callee does not read (printed `__noarg`, as every register
     /// position here); otherwise a stack argument prints `__unset(stack_..)`.
     pub noarg: bool,
-    /// A stack argument that is the content of a frame slot at the call (entry offset, bytes):
-    /// printed as that slot's variable (a local, or the function's own stack parameter) rather
-    /// than `__unset(..)`.
-    pub slot: Option<(i64, u32)>,
+    pub stack_load: Option<StackArgLoad>,
 }
 
 /// A type and a name for the variable that holds a value.
@@ -202,10 +210,17 @@ pub struct Facts<'a> {
     /// The parameter list in order. `None`: every register read at entry is an input named after
     /// the register.
     pub params: Option<&'a [ParamFact<'a>]>,
+    /// Register parameters with physical locations outside the ABI slots.
+    pub custom_params: RegSet,
     /// `None`: every `Return` prints the candidate result registers of its snapshot.
     pub result: Option<ResultFact<'a>>,
     /// Sorted by `call`.
     pub calls: &'a [CallFact<'a>],
+    /// Additional machine inputs to fact-backed calls, taken from the call snapshot and printed
+    /// separately from its arguments. Sorted by call instruction.
+    pub call_register_inputs: &'a [(Inst, RegSet)],
+    /// Physical inputs outside ABI slots, independent of the positional list. Sorted by call.
+    pub call_custom_gprs: &'a [(Inst, RegSet)],
     /// Sorted by `value`.
     pub values: &'a [ValueFact<'a>],
     pub structs: &'a [StructFact<'a>],
@@ -313,6 +328,14 @@ impl<'a> Facts<'a> {
         self.calls.get(index)
     }
 
+    pub(crate) fn register_inputs(&self, call: Inst) -> RegSet {
+        call_registers(self.call_register_inputs, call)
+    }
+
+    pub(crate) fn custom_gprs(&self, call: Inst) -> RegSet {
+        call_registers(self.call_custom_gprs, call)
+    }
+
     pub fn value_index(&self, value: Inst) -> Option<u32> {
         self.values.binary_search_by_key(&value, |fact| fact.value).ok().map(|index| index as u32)
     }
@@ -329,9 +352,54 @@ pub enum AddressKind {
     Data,
 }
 
-/// Resolves addresses to names. Every method has a default, so a resolver implements what it
-/// knows. Returned names are printed as they are: they must be C identifiers.
+/// A calling convention comment. Analysis proves the machine purge, not the source convention.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ConventionLabel {
+    Asserted(&'static str),
+    Likely { keyword: &'static str, proven_purge: u16 },
+}
+
+impl ConventionLabel {
+    pub fn keyword(self) -> &'static str {
+        match self {
+            Self::Asserted(keyword) | Self::Likely { keyword, .. } => keyword,
+        }
+    }
+
+    pub fn status(self) -> &'static str {
+        match self {
+            Self::Asserted(_) => "asserted",
+            Self::Likely { .. } => "likely",
+        }
+    }
+}
+
+impl std::fmt::Display for ConventionLabel {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(out, "{} ({}", self.keyword(), self.status())?;
+        if let Self::Likely { proven_purge, .. } = self {
+            write!(out, "; {proven_purge}-byte callee purge proven")?;
+        }
+        out.write_str(")")
+    }
+}
+
+/// Resolves addresses to names and their optional display annotations. Every method has a
+/// default, so a resolver implements what it knows. Returned names must be C identifiers.
 pub trait Names {
+    fn function_convention(&self) -> Option<ConventionLabel> {
+        None
+    }
+
+    fn call_convention(&self, _site: Va, _target: Va) -> Option<ConventionLabel> {
+        None
+    }
+
+    /// Whether a call's normal-return stack pointer is defined explicitly in the lifted IR.
+    fn call_normal_return_sp_known(&self, _site: Va, _target: Va) -> bool {
+        false
+    }
+
     /// The name of the function that starts at `va`.
     fn function_name(&self, _va: Va) -> Option<&str> {
         None
@@ -420,3 +488,10 @@ pub trait Names {
 pub struct NoNames;
 
 impl Names for NoNames {}
+
+fn call_registers(list: &[(Inst, RegSet)], call: Inst) -> RegSet {
+    match list.binary_search_by_key(&call, |&(inst, _)| inst) {
+        Ok(at) => list[at].1,
+        Err(_) => RegSet::EMPTY,
+    }
+}

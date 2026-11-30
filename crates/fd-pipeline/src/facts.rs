@@ -21,7 +21,7 @@
 
 use std::fmt::Write;
 
-use fd_analysis::interface::{CalleeKind, Evidence, Interface, Loc, ResultKind, ValueClass};
+use fd_analysis::interface::{CalleeKind, Evidence, Interface, Loc, ResultKind, ValueClass, is_custom_gpr};
 use fd_analysis::types::{Kind, Records, Tag, Types, ValueType, field_name};
 use fd_classes::{ClassId, ClassIndex};
 use fd_emit::{
@@ -30,7 +30,7 @@ use fd_emit::{
 };
 
 use crate::classtypes::ClassTypes;
-use fd_ir::{Inst, RegId};
+use fd_ir::{Inst, RegId, RegSet};
 
 /// Per call: the call, its ranges in `args`, `results`, `unset`, `stores`, `narrow` and
 /// `narrow_likely`, likely,
@@ -83,9 +83,12 @@ pub(crate) struct ClassCtx<'a> {
 #[derive(Default)]
 pub(crate) struct FactBuffers {
     params: Vec<ParamFact<'static>>,
+    custom_params: RegSet,
     /// Per parameter: the range in `names` of its name from the debug information (empty: none).
     param_names: Vec<(u32, u32)>,
     calls: Vec<CallRanges>,
+    call_register_inputs: Vec<(Inst, RegSet)>,
+    call_custom_gprs: Vec<(Inst, RegSet)>,
     args: Vec<Inst>,
     results: Vec<RegId>,
     unset: Vec<UnsetArg>,
@@ -151,9 +154,9 @@ fn type_hint(class: ValueClass, bits: u16) -> Option<TypeHint> {
 }
 
 /// The emitter's hint for a type of the type stage, on a value of `bits` bits.
-fn value_hint(vt: &ValueType, bits: u32) -> Option<TypeHint> {
+fn value_hint(vt: &ValueType, bits: u32, ptr_bits: u32) -> Option<TypeHint> {
     match vt.kind {
-        Kind::Ptr if bits == 64 => Some(TypeHint::Ptr { pointee: vt.pointee }),
+        Kind::Ptr if bits == ptr_bits => Some(TypeHint::Ptr { pointee: vt.pointee }),
         Kind::Float if matches!(bits, 32 | 64) => Some(TypeHint::Float),
         Kind::Int if vt.signed && matches!(bits, 8 | 16 | 32 | 64) => {
             Some(TypeHint::Int { bits: bits as u16, signed: true })
@@ -232,13 +235,17 @@ impl FactBuffers {
                 .map(|cx| crate::classtypes::ClassModel { index: cx.index, types: cx.types }.resolve(v))
                 .unwrap_or((None, None));
             let (resolved, table) = (resolved.map(fd_core::Va), table.map(|t| t.0));
-            self.vcalls.push((v.call, VcallFact { slot: v.slot, resolved, table }));
+            self.vcalls.push((v.call, VcallFact::RegisterReceiver { slot: v.slot, resolved, table }));
             self.receivers.push((v.call, v.receiver));
         }
+        self.vcalls
+            .extend(types.stack_vcalls.iter().map(|&(call, slot)| (call, VcallFact::StackReceiver { slot })));
         self.receivers.sort_unstable_by_key(|v| v.0);
         self.vcalls.sort_unstable_by_key(|v| v.0);
         self.params.clear();
         self.param_names.clear();
+        self.custom_params = RegSet::EMPTY;
+        let ptr_bits = func.isa().ptr_ty().bits();
         for (i, p) in interface.params.iter().enumerate() {
             let loc = match p.loc {
                 Loc::Reg(reg) => ParamLoc::Reg(reg),
@@ -250,14 +257,18 @@ impl FactBuffers {
             };
             let vt = types.params.get(i);
             let ty = match (p.class, p.loc) {
-                // An integer narrower than the 64-bit register or stack word: its own width.
+                // On IA-32 a 32-bit integer parameter inferred to be a pointer can carry it
+                // without narrowing. Keep the type stage's evidence in that case.
                 (ValueClass::Int, _) if matches!(p.bits, 8 | 16 | 32) => match vt {
+                    Some(vt) if vt.kind == Kind::Ptr && u32::from(p.bits) == ptr_bits => {
+                        value_hint(vt, bits, ptr_bits)
+                    }
                     Some(vt) if vt.kind == Kind::Int && vt.signed => {
                         Some(TypeHint::Int { bits: p.bits, signed: true })
                     }
                     _ => Some(TypeHint::Bits(p.bits)),
                 },
-                _ => vt.and_then(|vt| value_hint(vt, bits)).or_else(|| type_hint(p.class, p.bits)),
+                _ => vt.and_then(|vt| value_hint(vt, bits, ptr_bits)).or_else(|| type_hint(p.class, p.bits)),
             };
             let likely = p.evidence == Evidence::Likely;
             // The object a method works on (its class by its roles in the class model): `this`.
@@ -271,6 +282,11 @@ impl FactBuffers {
                     if types.views.get(view as usize).is_some_and(|v| v.tag.class_id().is_some()));
             let name = if this { Some("this") } else { p.name };
             self.params.push(ParamFact { loc, ty, name, likely });
+            if let Loc::Reg(reg) = p.loc
+                && is_custom_gpr(func.isa(), abi, reg)
+            {
+                self.custom_params.insert(reg);
+            }
             let debug = match (p.name, p.loc) {
                 (None, Loc::Reg(reg)) => debug_name(reg),
                 _ => None,
@@ -284,16 +300,16 @@ impl FactBuffers {
         let shape = interface.result.shape;
         self.result.clear();
         self.result_fact = match (shape.kind, shape.reg) {
-            // Two registers computed for the result: `__regs_t`, no narrow type.
-            (ResultKind::Value, Some(reg)) if interface.result.also.is_some() => {
+            // Two register results: `__regs_t`, no narrow scalar type.
+            (ResultKind::Value, Some(reg)) if shape.high.or(interface.result.also).is_some() => {
                 self.result.push(reg);
-                self.result.extend(interface.result.also);
+                self.result.extend(shape.high.or(interface.result.also));
                 Some((shape.evidence == Evidence::Likely, None, 0))
             }
             (ResultKind::Value, Some(reg)) => {
                 self.result.push(reg);
                 let reg_bits = func.isa().reg(reg).map_or(64, |d| u32::from(d.bits));
-                let ty = if reg_is_vector(reg) {
+                let ty = if reg_is_vector(func.isa(), reg) {
                     let class = if shape.bits == 32 || shape.bits == 64 {
                         ValueClass::Float
                     } else {
@@ -311,10 +327,14 @@ impl FactBuffers {
                         TypeHint::Bits(shape.bits)
                     })
                 } else {
-                    value_hint(&types.result, reg_bits)
+                    value_hint(&types.result, reg_bits, ptr_bits)
                 };
                 // A float in a vector register: its own width.
-                let bits = if reg_is_vector(reg) && matches!(shape.bits, 32 | 64) { shape.bits } else { 0 };
+                let bits = if reg_is_vector(func.isa(), reg) && matches!(shape.bits, 32 | 64) {
+                    shape.bits
+                } else {
+                    0
+                };
                 Some((shape.evidence == Evidence::Likely, ty, bits))
             }
             (ResultKind::Void, _) => Some((shape.evidence == Evidence::Likely, None, 0)),
@@ -329,6 +349,8 @@ impl FactBuffers {
         self.narrow.clear();
         self.narrow_likely.clear();
         self.calls.clear();
+        self.call_register_inputs.clone_from(&interface.call_register_inputs);
+        self.call_custom_gprs.clear();
         let first_reg = abi.int_args.first().copied();
         for call in &interface.calls {
             let args = interface.shown_args(call);
@@ -348,7 +370,14 @@ impl FactBuffers {
             {
                 self.args.push(self.receivers[i].1);
             }
+            let mut custom = RegSet::EMPTY;
             for arg in args {
+                if let Loc::Reg(reg) = arg.loc
+                    && is_custom_gpr(func.isa(), abi, reg)
+                {
+                    custom.insert(reg);
+                    continue;
+                }
                 match arg.value {
                     Some(value) => self.args.push(value),
                     None => {
@@ -357,7 +386,15 @@ impl FactBuffers {
                             Loc::Stack(off) => ParamLoc::Stack(off),
                         };
                         let position = (self.args.len() - starts[0]) as u32;
-                        self.unset.push(UnsetArg { position, loc, noarg: arg.unread, slot: arg.slot });
+                        let stack_load = arg.stack_load.map(|load| match load {
+                            fd_analysis::interface::StackArgLoad::Frame { offset, size } => {
+                                fd_emit::StackArgLoad::Frame { offset, size }
+                            }
+                            fd_analysis::interface::StackArgLoad::CallSpWord { offset } => {
+                                fd_emit::StackArgLoad::CallSpWord { offset }
+                            }
+                        });
+                        self.unset.push(UnsetArg { position, loc, noarg: arg.unread, stack_load });
                     }
                 }
                 if let (true, Some(store)) = (arg.store_removable, arg.store) {
@@ -372,6 +409,9 @@ impl FactBuffers {
                 if let (Loc::Reg(reg), 8 | 16) = (arg.loc, arg.likely_bits) {
                     self.narrow_likely.push((reg, arg.likely_bits));
                 }
+            }
+            if !custom.is_empty() {
+                self.call_custom_gprs.push((call.call, custom));
             }
             self.results.extend(call.results.iter().flatten());
             // (A presented call keeps the mark of the guessed list it replaces: the text is the
@@ -396,10 +436,14 @@ impl FactBuffers {
         }
         self.copy_calls(copies);
         self.calls.sort_unstable_by_key(|c| c.0);
+        self.call_register_inputs.sort_unstable_by_key(|c| c.0);
+        self.call_custom_gprs.sort_unstable_by_key(|c| c.0);
 
         self.values.clear();
         for &(value, vt) in &types.values {
-            let Some(ty) = value_hint(&vt, func.ty(value).bits()) else { continue };
+            let Some(ty) = value_hint(&vt, func.ty(value).bits(), ptr_bits) else {
+                continue;
+            };
             self.values.push(ValueFact {
                 value,
                 ty: Some(ty),
@@ -611,8 +655,10 @@ impl FactBuffers {
         let store = u.bound.store();
         // Names the text can print: identifiers that are not reserved and shadow nothing the
         // text may name.
+        let mode =
+            if func.isa().ptr_ty() == fd_ir::Ty::I32 { fd_x86::Mode::Ia32 } else { fd_x86::Mode::Long };
         let usable =
-            |name: &str| -> bool { crate::cnames::usable(name) && !(u.taken)(name) || name == "this" };
+            |name: &str| -> bool { crate::cnames::usable(name, mode) && !(u.taken)(name) || name == "this" };
         if let Some(sig) = &user.sig {
             let mut params = Vec::with_capacity(sig.params.len());
             let mut names = Vec::with_capacity(sig.params.len());
@@ -626,7 +672,7 @@ impl FactBuffers {
                 let view = k.and_then(|k| types.params.get(k)).and_then(|vt| vt.pointee);
                 let reg_bits = match p.loc {
                     ParamLoc::Reg(r) => func.isa().reg(r).map_or(64, |d| u32::from(d.bits)),
-                    ParamLoc::Stack(_) => 64,
+                    ParamLoc::Stack(_) => abi.stack_slot_bytes * 8,
                 };
                 let ty = if p.part.is_some() { None } else { self.user_hint(store, p.ty, view, reg_bits) };
                 params.push(ParamFact { loc: p.loc, ty, name: None, likely: false });
@@ -656,7 +702,7 @@ impl FactBuffers {
                 });
                 if !listed && q.used && q.evidence == Evidence::Proven {
                     let at = match q.loc {
-                        Loc::Reg(r) => fd_x86::ISA.reg_name(r).to_string(),
+                        Loc::Reg(r) => func.isa().reg_name(r).to_string(),
                         Loc::Stack(o) => format!("the stack at entry+{o:#x}"),
                     };
                     self.user.notes.push(format!(
@@ -667,30 +713,48 @@ impl FactBuffers {
             self.params = params;
             self.param_names = names;
             self.variadic = sig.sig.variadic;
-            self.result.clear();
-            self.result_fact = match sig.result {
-                Some((reg, ty)) => {
-                    self.result.push(reg);
-                    let reg_bits = func.isa().reg(reg).map_or(64, |d| u32::from(d.bits));
-                    let view = types.result.pointee;
-                    let hint = self.user_hint(store, ty, view, reg_bits);
-                    let bits = match store.scalar(ty) {
-                        Some(fd_project::ctype::Scalar::Float { bits }) if reg_is_vector(reg) => bits,
-                        _ => 0,
-                    };
-                    Some((false, hint, bits))
-                }
-                None => {
-                    if interface.result.shape.kind == ResultKind::Value
-                        && interface.result.shape.evidence == Evidence::Proven
-                    {
-                        self.user.notes.push(
-                            "the signature returns void; the code returns a value: not printed".to_string(),
-                        );
+            if !sig.result_unplaced {
+                self.result.clear();
+                self.result_fact = match sig.result {
+                    Some((reg, ty)) => {
+                        self.result.push(reg);
+                        let reg_bits = func.isa().reg(reg).map_or(64, |d| u32::from(d.bits));
+                        let view = types.result.pointee;
+                        let hint = self.user_hint(store, ty, view, reg_bits);
+                        let bits = match store.scalar(ty) {
+                            Some(fd_project::ctype::Scalar::Float { bits })
+                                if reg_is_vector(func.isa(), reg) =>
+                            {
+                                bits
+                            }
+                            _ => 0,
+                        };
+                        Some((false, hint, bits))
                     }
-                    Some((false, None, 0))
+                    None => {
+                        if interface.result.shape.kind == ResultKind::Value
+                            && interface.result.shape.evidence == Evidence::Proven
+                        {
+                            self.user.notes.push(
+                                "the signature returns void; the code returns a value: not printed"
+                                    .to_string(),
+                            );
+                        }
+                        Some((false, None, 0))
+                    }
+                };
+            } else {
+                self.user
+                    .notes
+                    .push("the signature's result is unplaced: using the analyzed result".to_string());
+            }
+            if mode == fd_x86::Mode::Ia32 {
+                for name in &sig.unplaced {
+                    self.user
+                        .notes
+                        .push(format!("the signature's parameter `{name}` has no printable location"));
                 }
-            };
+            }
         } else {
             for (index, name, ty) in &user.params {
                 let k = *index as usize - 1;
@@ -713,7 +777,7 @@ impl FactBuffers {
                 if let Some(ty) = ty {
                     let reg_bits = match self.params[k].loc {
                         ParamLoc::Reg(r) => func.isa().reg(r).map_or(64, |d| u32::from(d.bits)),
-                        ParamLoc::Stack(_) => 64,
+                        ParamLoc::Stack(_) => abi.stack_slot_bytes * 8,
                     };
                     let view = types.params.get(k).and_then(|vt| vt.pointee);
                     self.params[k].ty = self.user_hint(store, *ty, view, reg_bits);
@@ -742,7 +806,6 @@ impl FactBuffers {
         }
         self.enum_inputs.sort_unstable();
         self.enum_inputs.dedup_by_key(|e| e.0);
-        let _ = abi;
     }
 
     /// The index of enum `e` among this function's (registered with its constants on first
@@ -852,6 +915,11 @@ impl FactBuffers {
                 };
                 let args = copied_range(&mut self.args, args);
                 let stores = copied_range(&mut self.stores, stores);
+                for inputs in [&mut self.call_register_inputs, &mut self.call_custom_gprs] {
+                    if let Some(&(_, regs)) = inputs.iter().find(|&&(i, _)| i == call) {
+                        inputs.push((copy, regs));
+                    }
+                }
                 self.calls.push((
                     copy,
                     [args, results, unset, stores, narrow, narrow_likely],
@@ -977,6 +1045,7 @@ impl FactBuffers {
         }
         Facts {
             params: Some(params),
+            custom_params: self.custom_params,
             result: self.result_fact.map(|(likely, ty, bits)| ResultFact {
                 regs: &self.result,
                 ty,
@@ -984,6 +1053,8 @@ impl FactBuffers {
                 likely,
             }),
             calls,
+            call_register_inputs: &self.call_register_inputs,
+            call_custom_gprs: &self.call_custom_gprs,
             values: &self.values,
             structs,
             size: Some(size),
@@ -1048,6 +1119,6 @@ pub(crate) fn struct_name(out: &mut String, tag: Tag, library: Option<&str>) {
     }
 }
 
-fn reg_is_vector(reg: RegId) -> bool {
-    fd_x86::ISA.reg(reg).is_some_and(|d| d.bits > 64)
+fn reg_is_vector(isa: &fd_ir::IsaDesc, reg: RegId) -> bool {
+    isa.reg(reg).is_some_and(|d| d.bits > 64)
 }

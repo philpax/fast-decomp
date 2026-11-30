@@ -4,14 +4,34 @@
 use core::fmt;
 
 use fd_core::{BlockEnd, CallSite, DiagCode, Diagnostic, FgBlock, FuncGraph, Va};
-use fd_ir::{AbiDesc, Block, Builder, Function, Inst, RegId, RegSet, SiteData, TrapKind, Ty, UndefReason};
+use fd_ir::{
+    AbiDesc, Block, Builder, Function, Inst, IsaDesc, RegId, RegSet, SiteData, TrapKind, Ty, UndefReason,
+};
 use iced_x86::{
     Code, Decoder, DecoderOptions, FlowControl, Instruction, InstructionInfoFactory, Mnemonic, OpKind,
+    Register,
 };
 
 use crate::cx::{Bail, FlagSrc, Lifter};
 use crate::flags::{self, BlockFlags};
-use crate::regs::{self, ALL_GPRS, ISA, RSP, STATUS_FLAG_SET};
+use crate::regs::{self, ALL_GPRS, ISA, ISA32, RAX, RSP, STATUS_FLAG_SET};
+use crate::split_frame::{FrameCall, SplitFrame};
+
+/// The execution mode selected by the image.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    Ia32,
+    Long,
+}
+
+impl Mode {
+    pub const fn isa(self) -> &'static IsaDesc {
+        match self {
+            Self::Ia32 => &ISA32,
+            Self::Long => &ISA,
+        }
+    }
+}
 
 /// Where the lifter reads code bytes from.
 pub trait CodeSource<'c> {
@@ -54,6 +74,15 @@ pub struct CallSpec<'a> {
     pub clobbers: RegSet,
     /// The callee does not return.
     pub noreturn: bool,
+    /// Proven register values on normal return, without replacing the call's effects.
+    pub normal_return: Option<CallNormalReturn>,
+}
+
+/// A proven normal-return relation for a retained call.
+#[derive(Clone, Copy, Debug)]
+pub enum CallNormalReturn {
+    /// The byte-proven PE32 VC8 allocating probe, with pre-call EAX and ESP in the snapshot.
+    Pe32Vc8StackProbe,
 }
 
 /// Supplies better facts than the ABI for the calls of a function, for instance from the
@@ -65,6 +94,11 @@ pub trait CallResolver {
     /// last instruction), `target` the static callee when known, `tail` whether it is a tail
     /// call. `None` keeps the ABI's defaults.
     fn resolve(&self, site: Va, target: Option<Va>, tail: bool) -> Option<CallSpec<'_>>;
+
+    /// Net caller stack adjustment beyond popping the return address, if established for this call.
+    fn stack_cleanup(&self, _site: Va, _target: Option<Va>) -> Option<u16> {
+        None
+    }
 }
 
 /// Lifting options.
@@ -80,6 +114,8 @@ pub struct LiftOptions<'r> {
     /// is a call through `rax`: the stub pushes nothing and jumps there with the return
     /// address in place, so the two are the same transfer.
     pub through_rax: &'r [Va],
+    /// Enable split SEH frame recovery for PE32 by supplying an executable-range check.
+    pub pe32_split_frames: Option<&'r dyn Fn(Va, usize) -> bool>,
 }
 
 impl fmt::Debug for LiftOptions<'_> {
@@ -88,6 +124,7 @@ impl fmt::Debug for LiftOptions<'_> {
             .field("all_flags", &self.all_flags)
             .field("resolver", &self.resolver.is_some())
             .field("through_rax", &self.through_rax.len())
+            .field("pe32_split_frames", &self.pe32_split_frames.is_some())
             .finish()
     }
 }
@@ -129,6 +166,7 @@ pub struct LiftScratch {
     unlifted: Vec<(Mnemonic, u32)>,
     insts: Vec<Instruction>,
     infos: Vec<flags::FlagInfo>,
+    pc_thunks: Vec<Option<RegId>>,
     live: Vec<u8>,
     blocks: Vec<BlockFlags>,
     /// Per graph block: the address where decoding stopped early, if it did.
@@ -159,6 +197,7 @@ impl LiftScratch {
             unlifted: Vec::new(),
             insts: Vec::new(),
             infos: Vec::new(),
+            pc_thunks: Vec::new(),
             live: Vec::new(),
             blocks: Vec::new(),
             stops: Vec::new(),
@@ -231,11 +270,45 @@ pub fn lift_with<'c>(
     out: &mut Function,
     scratch: &mut LiftScratch,
 ) -> LiftStats {
-    out.reset(&ISA);
+    lift_mode(Mode::Long, graph, code, abi, options, out, scratch)
+}
+
+/// Lifts a function in the execution mode of its image.
+pub fn lift_mode<'c>(
+    mode: Mode,
+    graph: &FuncGraph,
+    code: &impl CodeSource<'c>,
+    abi: &AbiDesc,
+    options: &LiftOptions,
+    out: &mut Function,
+    scratch: &mut LiftScratch,
+) -> LiftStats {
+    out.reset(mode.isa());
     out.va = graph.entry();
     scratch.diagnostics.clear();
     let t = fd_core::phase!("lift.decode");
-    decode(graph, code, scratch);
+    decode(graph, code, u32::from(mode.isa().ptr_bits), scratch);
+    let split_frame = if mode == Mode::Ia32 && scratch.stops.iter().all(Option::is_none) {
+        options.pe32_split_frames.and_then(|is_executable| {
+            SplitFrame::recognize(graph, code, &scratch.insts, &scratch.blocks, is_executable)
+        })
+    } else {
+        None
+    };
+    scratch.pc_thunks.clear();
+    if mode == Mode::Ia32 {
+        for (block, info) in graph.blocks().iter().zip(&scratch.blocks) {
+            for offset in 0..info.count {
+                let i = (info.first + offset) as usize;
+                let noreturn = offset + 1 == info.count && block.end_kind == BlockEnd::NoReturnCall;
+                let reg = if noreturn { None } else { pc_thunk(code, &scratch.insts[i]) };
+                if reg.is_some() || split_frame.is_some_and(|frame| frame.is_leave(scratch.insts[i].ip())) {
+                    scratch.infos[i] = flags::FlagInfo::default();
+                }
+                scratch.pc_thunks.push(reg);
+            }
+        }
+    }
     drop(t);
     let t = fd_core::phase!("lift.flags");
     if options.all_flags {
@@ -246,6 +319,11 @@ pub fn lift_with<'c>(
     }
     abi.call_reads(&mut scratch.call_reads);
     abi.return_reads(&mut scratch.return_reads);
+    if mode == Mode::Ia32 {
+        // ST(0) is selected by the *exit* TOP and tags. Capture the physical roots without
+        // claiming a logical result: RET also completes when FLD leaves a deferred exception.
+        scratch.return_reads.extend(regs::X87_STACK.iter());
+    }
     abi.tail_call_reads(&mut scratch.tail_reads);
     (scratch.call_writes, scratch.call_clobbers) = crate::abi::call_sets(abi);
     drop(t);
@@ -260,7 +338,7 @@ pub fn lift_with<'c>(
             lifter.b.new_block();
         }
         for id in graph.blocks().ids() {
-            lift_block(&mut lifter, graph, id, &mut stats);
+            lift_block(&mut lifter, graph, id, split_frame, &mut stats);
         }
     }
     if let Some(entry) = graph.entry_block() {
@@ -279,7 +357,7 @@ fn ir_block(block: FgBlock) -> Block {
 
 /// Decodes every block into `scratch.insts`, recording where a block's bytes are missing, do not
 /// decode, or decode past the block's end. A run of adjacent blocks shares one decoder.
-fn decode<'c>(graph: &FuncGraph, code: &impl CodeSource<'c>, scratch: &mut LiftScratch) {
+fn decode<'c>(graph: &FuncGraph, code: &impl CodeSource<'c>, bitness: u32, scratch: &mut LiftScratch) {
     scratch.insts.clear();
     scratch.infos.clear();
     scratch.blocks.clear();
@@ -296,7 +374,7 @@ fn decode<'c>(graph: &FuncGraph, code: &impl CodeSource<'c>, scratch: &mut LiftS
         let length = |from: Va, to: Va| usize::try_from(to.0.saturating_sub(from.0)).unwrap_or(usize::MAX);
         match code.code(base, length(base, run[run.len() - 1].end)) {
             Some(bytes) => {
-                let mut decoder = Decoder::with_ip(64, bytes, base.0, DecoderOptions::NONE);
+                let mut decoder = Decoder::with_ip(bitness, bytes, base.0, DecoderOptions::NONE);
                 for block in run {
                     decode_block(Some((&mut decoder, base)), block.start, block.end, scratch);
                 }
@@ -307,7 +385,7 @@ fn decode<'c>(graph: &FuncGraph, code: &impl CodeSource<'c>, scratch: &mut LiftS
                     match code.code(block.start, length(block.start, block.end)) {
                         Some(bytes) => {
                             let mut decoder =
-                                Decoder::with_ip(64, bytes, block.start.0, DecoderOptions::NONE);
+                                Decoder::with_ip(bitness, bytes, block.start.0, DecoderOptions::NONE);
                             decode_block(Some((&mut decoder, block.start)), block.start, block.end, scratch);
                         }
                         None => decode_block(None, block.start, block.end, scratch),
@@ -353,7 +431,13 @@ fn decode_block(decoder: Option<(&mut Decoder<'_>, Va)>, start: Va, end: Va, scr
     scratch.blocks.push(BlockFlags { first, count, ..BlockFlags::default() });
 }
 
-fn lift_block(lifter: &mut Lifter<'_, '_>, graph: &FuncGraph, id: FgBlock, stats: &mut LiftStats) {
+fn lift_block(
+    lifter: &mut Lifter<'_, '_>,
+    graph: &FuncGraph,
+    id: FgBlock,
+    split_frame: Option<SplitFrame<'_>>,
+    stats: &mut LiftStats,
+) {
     let data = *graph.block(id);
     let info = lifter.scratch.blocks[id.index()];
     let stop = lifter.scratch.stops[id.index()];
@@ -381,8 +465,21 @@ fn lift_block(lifter: &mut Lifter<'_, '_>, graph: &FuncGraph, id: FgBlock, stats
         while calls.next_if(|site| site.va.0 < ins.ip()).is_some() {}
         let call = if flags::is_real_call(&ins) { calls.next_if(|site| site.va.0 == ins.ip()) } else { None };
         let last = offset + 1 == info.count && stop.is_none();
-        let outcome =
-            if last { lift_last(lifter, graph, id, data.end_kind, call) } else { lift_inner(lifter, call) };
+        let outcome = if let Some(frame_call) = split_frame.and_then(|frame| frame.call_at(ins.ip())) {
+            match frame_call {
+                FrameCall::Replay(helper) => lift_split_frame_call(lifter, ins, live, helper),
+                FrameCall::OpaqueLeave => lift_opaque_split_leave(lifter, ins),
+            }
+            Outcome::Continues
+        } else if let Some(&Some(reg)) = lifter.scratch.pc_thunks.get(index) {
+            let pc = lifter.c(Ty::I32, ins.next_ip());
+            lifter.set(reg, pc);
+            Outcome::Continues
+        } else if last {
+            lift_last(lifter, graph, id, data.end_kind, call)
+        } else {
+            lift_inner(lifter, call)
+        };
         match lifter.class_of_last {
             Class::Exact => stats.exact += 1,
             Class::Intrinsic => stats.intrinsic += 1,
@@ -435,7 +532,7 @@ fn lift_block(lifter: &mut Lifter<'_, '_>, graph: &FuncGraph, id: FgBlock, stats
         }
         (BlockEnd::FallOut { target }, _) => {
             // Control runs on into the function that starts at the next address.
-            let callee = lifter.c(Ty::I64, target.0);
+            let callee = lifter.c(lifter.ptr_ty(), target.0);
             lifter.tail_call(callee, Some(target));
         }
         _ => lifter.unresolved_jump_to(data.end.0),
@@ -458,18 +555,37 @@ pub(crate) enum Class {
     Unknown,
 }
 
+// GCC's get-PC thunk: mov r32, [esp]; ret. A call enters with its own next IP
+// at [esp], and the thunk restores the caller's ESP and leaves flags intact.
+fn pc_thunk<'c>(code: &impl CodeSource<'c>, ins: &Instruction) -> Option<RegId> {
+    if ins.mnemonic() != Mnemonic::Call || ins.op0_kind() != OpKind::NearBranch32 || flags::is_call_next(ins)
+    {
+        return None;
+    }
+    let mut target = Va(ins.near_branch_target());
+    let mut bytes = code.code(target, 4)?;
+    if bytes == [0xf3, 0x0f, 0x1e, 0xfb] {
+        target = Va(u64::from((target.0 as u32).wrapping_add(4)));
+        bytes = code.code(target, 4)?;
+    }
+    let [0x8b, modrm, 0x24, 0xc3] = bytes else { return None };
+    let reg = (modrm >> 3) & 7;
+    (*modrm & 0xc7 == 4 && reg != 4).then(|| regs::gpr(u32::from(reg)))
+}
+
 /// A near `jmp` in any form.
 fn is_near_jmp(ins: &Instruction) -> bool {
-    matches!(ins.code(), Code::Jmp_rel8_64 | Code::Jmp_rel32_64 | Code::Jmp_rm64)
+    ins.is_jmp_short_or_near() || ins.is_jmp_near_indirect()
 }
 
 fn is_near_ret(ins: &Instruction) -> bool {
-    matches!(ins.code(), Code::Retnq | Code::Retnq_imm16)
+    matches!(ins.code(), Code::Retnd | Code::Retnd_imm16 | Code::Retnq | Code::Retnq_imm16)
 }
 
 /// An instruction that jumps when a condition holds: `jcc`, `jrcxz`, `jecxz`, `loop*`.
 fn is_cond_jump(ins: &Instruction) -> bool {
-    ins.flow_control() == FlowControl::ConditionalBranch && ins.op0_kind() == OpKind::NearBranch64
+    ins.flow_control() == FlowControl::ConditionalBranch
+        && matches!(ins.op0_kind(), OpKind::NearBranch16 | OpKind::NearBranch32 | OpKind::NearBranch64)
 }
 
 /// Lifts an instruction that is not the last of its block.
@@ -482,12 +598,18 @@ fn lift_inner(lifter: &mut Lifter<'_, '_>, call: Option<&CallSite>) -> Outcome {
         }
         // `call $+5` reads RIP: it pushes the address of the next instruction and goes there.
         _ if flags::is_call_next(&ins) => {
-            let next = lifter.c(Ty::I64, ins.next_ip());
+            let next = lifter.c(lifter.ptr_ty(), ins.next_ip());
             lifter.push_value(next);
             Outcome::Continues
         }
         FlowControl::Call | FlowControl::IndirectCall if ins.mnemonic() == Mnemonic::Call => {
-            lift_call(lifter, call, false)
+            if matches!(ins.code(), Code::Call_rel16 | Code::Call_rm16) {
+                lifter.rollback_to_unknown();
+                lifter.unresolved_jump_undef();
+                Outcome::Terminated
+            } else {
+                lift_call(lifter, call, false)
+            }
         }
         _ if is_cond_jump(&ins) => {
             // A conditional jump the graph does not end the block with: its target is outside
@@ -561,7 +683,7 @@ fn lift_last(
                     let taken = lifter.b.new_block();
                     lifter.b.branch(cond, taken, ir_block(succs[0].target));
                     lifter.start_block(taken);
-                    let callee = lifter.c(Ty::I64, target.0);
+                    let callee = lifter.c(lifter.ptr_ty(), target.0);
                     lifter.tail_call(callee, Some(target));
                     Outcome::Terminated
                 }
@@ -579,7 +701,7 @@ fn lift_last(
                     let not_taken = lifter.b.new_block();
                     lifter.b.branch(cond, ir_block(succs[0].target), not_taken);
                     lifter.start_block(not_taken);
-                    let callee = lifter.c(Ty::I64, target.0);
+                    let callee = lifter.c(lifter.ptr_ty(), target.0);
                     lifter.tail_call(callee, Some(target));
                     Outcome::Terminated
                 }
@@ -592,11 +714,15 @@ fn lift_last(
         }
         BlockEnd::Switch { .. } if is_near_jmp(&ins) => lift_switch(lifter, graph, id),
         BlockEnd::Return if is_near_ret(&ins) => lift_ret(lifter),
+        BlockEnd::Return if ins.mnemonic() == Mnemonic::Ret => {
+            lifter.rollback_to_unknown();
+            lifter.unresolved_jump_undef();
+            Outcome::Terminated
+        }
         BlockEnd::TailCall { target } if is_near_jmp(&ins) => match lifter.branch_target() {
             Ok(value) => {
-                let direct = target.or_else(|| {
-                    (ins.op0_kind() == OpKind::NearBranch64).then(|| Va(ins.near_branch_target()))
-                });
+                let direct =
+                    target.or_else(|| ins.is_jmp_short_or_near().then(|| Va(ins.near_branch_target())));
                 lifter.tail_call(value, direct);
                 Outcome::Terminated
             }
@@ -676,7 +802,7 @@ fn lift_call(lifter: &mut Lifter<'_, '_>, site: Option<&CallSite>, last_noreturn
     };
     let mut direct = site
         .and_then(|site| site.target)
-        .or_else(|| (ins.op0_kind() == OpKind::NearBranch64).then(|| Va(ins.near_branch_target())));
+        .or_else(|| ins.is_call_near().then(|| Va(ins.near_branch_target())));
     let (target, direct) = match direct {
         Some(stub) if lifter.through_rax.binary_search(&stub).is_ok() => {
             direct = None;
@@ -686,9 +812,33 @@ fn lift_call(lifter: &mut Lifter<'_, '_>, site: Option<&CallSite>, last_noreturn
     };
     let mut noreturn = site.is_some_and(|site| site.noreturn) || last_noreturn;
     let spec = lifter.resolver.and_then(|resolver| resolver.resolve(Va(ins.ip()), direct, false));
+    let returns = !noreturn && !spec.is_some_and(|s| s.noreturn);
+    let probe_inputs = match spec.and_then(|s| s.normal_return) {
+        Some(CallNormalReturn::Pe32Vc8StackProbe) if returns && ins.code() == Code::Call_rel32_32 => {
+            Some((lifter.get(RSP), lifter.get(RAX)))
+        }
+        _ => None,
+    };
+    let cleanup = if probe_inputs.is_some() {
+        None
+    } else if lifter.ptr_ty() == Ty::I32 {
+        lifter.resolver.and_then(|resolver| resolver.stack_cleanup(Va(ins.ip()), direct))
+    } else {
+        Some(0)
+    };
+    let sp_write = if probe_inputs.is_none() && cleanup.is_none() && returns {
+        lifter.diag(
+            Diagnostic::warning(DiagCode::UnprovenStack, Some(Va(ins.ip())))
+                .with_message("callee stack cleanup is unknown"),
+        );
+        RegSet::from_regs(&[RSP])
+    } else {
+        RegSet::EMPTY
+    };
     match spec {
         None => {
-            let (writes, clobbers) = (lifter.scratch.call_writes, lifter.scratch.call_clobbers);
+            let (writes, clobbers) =
+                (lifter.scratch.call_writes.union(sp_write), lifter.scratch.call_clobbers);
             let site = SiteData::call(direct, noreturn, writes).with_clobbers(clobbers);
             let reads = core::mem::take(&mut lifter.scratch.call_reads);
             lifter.b.call(target, site, &reads, &[]);
@@ -697,7 +847,7 @@ fn lift_call(lifter: &mut Lifter<'_, '_>, site: Option<&CallSite>, last_noreturn
         Some(spec) => {
             noreturn |= spec.noreturn;
             let flags = STATUS_FLAG_SET.difference(spec.writes);
-            let site = SiteData::call(direct, noreturn, spec.writes)
+            let site = SiteData::call(direct, noreturn, spec.writes.union(sp_write))
                 .with_clobbers(spec.clobbers.difference(spec.writes).union(flags));
             let reads = lifter.spec_reads(spec.reads, false);
             lifter.b.call(target, site, &reads, &[]);
@@ -709,19 +859,74 @@ fn lift_call(lifter: &mut Lifter<'_, '_>, site: Option<&CallSite>, last_noreturn
         lifter.b.unreachable();
         Outcome::Terminated
     } else {
+        if let Some((sp, size)) = probe_inputs {
+            // Refine only the normal continuation; the call retains all memory effects and faults.
+            let word = lifter.c(Ty::I32, 4);
+            let call_slot = lifter.b.sub(sp, word);
+            let relocated_slot = lifter.b.sub_sat_u(call_slot, size);
+            let sp = lifter.b.add(relocated_slot, word);
+            lifter.set(RSP, sp);
+            let continuation = lifter.c(Ty::I32, ins.next_ip());
+            lifter.set(RAX, continuation);
+        } else if let Some(pop) = cleanup.filter(|&n| n != 0) {
+            let sp = lifter.get(RSP);
+            let n = lifter.c(lifter.ptr_ty(), u64::from(pop));
+            let sp = lifter.b.add(sp, n);
+            lifter.set(RSP, sp);
+        }
         Outcome::Continues
     }
 }
 
+/// Replay the certified helper on the caller's normal path, including its real call push and
+/// `ret` pop. The split-frame proof guarantees that the popped PC is this site's continuation.
+fn lift_split_frame_call(lifter: &mut Lifter<'_, '_>, call: Instruction, live: u8, helper: &[u8]) {
+    let continuation = lifter.c(Ty::I32, call.next_ip());
+    lifter.push_value(continuation);
+    let mut decoder = Decoder::with_ip(32, helper, call.near_branch_target(), DecoderOptions::NONE);
+    while decoder.can_decode() {
+        let ins = decoder.decode();
+        if ins.code() == Code::Retnd {
+            lifter.advance_stack(Ty::I32);
+        } else {
+            lifter.begin(ins, live & flags::ALL);
+            lifter.b.set_va(Va(call.ip()));
+            lifter.lift_plain();
+        }
+        debug_assert_eq!(lifter.class_of_last, Class::Exact);
+    }
+}
+
+/// The helper rejoins at its call continuation, but this path has no enclosing anchor proof.
+/// Do not apply a calling-convention default or publish an ESP reset or restored registers.
+fn lift_opaque_split_leave(lifter: &mut Lifter<'_, '_>, call: Instruction) {
+    use regs::{FS_BASE, RBP, RBX, RCX, RDI, RSI};
+
+    let target = Va(call.near_branch_target());
+    let callee = lifter.c(Ty::I32, target.0);
+    let writes = RegSet::from_regs(&[RCX, RDI, RSI, RBX, RBP, RSP]);
+    lifter.diag(
+        Diagnostic::warning(DiagCode::UnprovenStack, Some(Va(call.ip())))
+            .with_message("callee stack cleanup is unknown"),
+    );
+    lifter.b.call(callee, SiteData::call(Some(target), false, writes), &[RBP, FS_BASE, RSP], &[]);
+    lifter.forget_registers();
+}
+
 /// `ret` / `ret n`: the instruction's own stack adjustment, then `Return`.
 fn lift_ret(lifter: &mut Lifter<'_, '_>) -> Outcome {
-    let extra = if lifter.ins.code() == Code::Retnq_imm16 { u64::from(lifter.ins.immediate16()) } else { 0 };
+    let extra = if matches!(lifter.ins.code(), Code::Retnq_imm16 | Code::Retnd_imm16) {
+        lifter.ins.immediate16()
+    } else {
+        0
+    };
+    let ty = lifter.ptr_ty();
     let sp = lifter.get(RSP);
-    let amount = lifter.c(Ty::I64, 8 + extra);
+    let amount = lifter.c(ty, u64::from(ty.bits() / 8) + u64::from(extra));
     let sp = lifter.b.add(sp, amount);
     lifter.set(RSP, sp);
     let reads = core::mem::take(&mut lifter.scratch.return_reads);
-    lifter.b.ret(&reads, &[]);
+    lifter.b.ret_with_pop(&reads, &[], if ty == Ty::I32 { extra } else { 0 });
     lifter.scratch.return_reads = reads;
     Outcome::Terminated
 }
@@ -730,7 +935,8 @@ fn lift_ret(lifter: &mut Lifter<'_, '_>) -> Outcome {
 fn lift_jump_out(lifter: &mut Lifter<'_, '_>) -> Outcome {
     match lifter.branch_target() {
         Ok(target) => {
-            lifter.b.indirect_jump(target, &INDIRECT_JUMP_READS, &[]);
+            let reads = lifter.indirect_reads();
+            lifter.b.indirect_jump(target, reads, &[]);
         }
         Err(Bail) => {
             lifter.rollback_to_unknown();
@@ -803,14 +1009,24 @@ impl Lifter<'_, '_> {
     /// An unresolved jump to a known address: control continues there, outside what the graph
     /// describes.
     fn unresolved_jump_to(&mut self, target: u64) {
-        let target = self.c(Ty::I64, target);
-        self.b.indirect_jump(target, &INDIRECT_JUMP_READS, &[]);
+        let target = self.c(self.ptr_ty(), target);
+        let reads = self.indirect_reads();
+        self.b.indirect_jump(target, reads, &[]);
     }
 
     /// An unresolved jump to an address nothing is known about.
     fn unresolved_jump_undef(&mut self) {
-        let target = self.b.undef(Ty::I64, UndefReason::Other);
-        self.b.indirect_jump(target, &INDIRECT_JUMP_READS, &[]);
+        let target = self.b.undef(self.ptr_ty(), UndefReason::Other);
+        let reads = self.indirect_reads();
+        self.b.indirect_jump(target, reads, &[]);
+    }
+
+    fn indirect_reads(&self) -> &'static [RegId] {
+        if self.ptr_ty() == Ty::I32 {
+            &[regs::RAX, regs::RCX, regs::RDX, regs::RBX, regs::RBP, regs::RSI, regs::RDI, RSP]
+        } else {
+            &INDIRECT_JUMP_READS
+        }
     }
 
     fn tail_call(&mut self, target: Inst, direct: Option<Va>) {
@@ -842,7 +1058,7 @@ impl Lifter<'_, '_> {
         let callee_saved = if tail { self.abi.callee_saved } else { RegSet::EMPTY };
         let sp = self.abi.sp;
         for reg in reads.iter().copied().chain(callee_saved.iter()).chain([sp]) {
-            if ISA.reg(reg).is_some() && reg != sp && seen.insert(reg) {
+            if self.b.func().isa().reg(reg).is_some() && reg != sp && seen.insert(reg) {
                 list.push(reg);
             }
         }
@@ -853,25 +1069,40 @@ impl Lifter<'_, '_> {
     /// The destination of the current `jmp` or `call`: a constant, or the value of its operand.
     fn branch_target(&mut self) -> Result<Inst, Bail> {
         match self.ins.op0_kind() {
-            OpKind::NearBranch64 => Ok(self.c(Ty::I64, self.ins.near_branch_target())),
+            OpKind::NearBranch16 | OpKind::NearBranch32 | OpKind::NearBranch64 => {
+                Ok(self.c(self.ptr_ty(), self.ins.near_branch_target()))
+            }
             OpKind::Register | OpKind::Memory if self.ins.code() != Code::INVALID => {
                 let value = self.read(0)?;
-                if self.b.ty(value) == Ty::I64 { Ok(value) } else { Err(Bail) }
+                if self.b.ty(value) == self.ptr_ty() {
+                    Ok(value)
+                } else if self.b.ty(value) == Ty::I16 && self.ptr_ty() == Ty::I32 && is_near_jmp(&self.ins) {
+                    Ok(self.zx(Ty::I32, value))
+                } else {
+                    Err(Bail)
+                }
             }
             _ => Err(Bail),
         }
     }
 
-    /// Remembers the index register of the current instruction's memory operand: the selector of
-    /// the block's jump table.
+    /// Remembers the selector at the instruction identified by the jump-table proof.
     fn capture_selector(&mut self) {
-        let index = self.ins.memory_index();
+        let mut index = self.ins.memory_index();
+        if self.ptr_ty() == Ty::I32
+            && index == Register::None
+            && self.ins.code() == Code::Movzx_r32_rm8
+            && self.ins.op1_kind() == OpKind::Memory
+            && self.ins.segment_prefix() == Register::None
+            && self.ins.memory_displ_size() == 4
+            && self.ins.memory_base().is_gpr32()
+        {
+            // In the PE32 two-level proof, `[selector + disp32]` uses the ModRM base.
+            index = self.ins.memory_base();
+        }
         let has_memory = (0..self.ins.op_count()).any(|i| self.ins.op_kind(i) == OpKind::Memory);
         self.selector = match regs::gpr_loc(index) {
-            Some(loc) if has_memory && loc.bits >= 32 => {
-                let root = self.get(loc.root);
-                Some(if loc.bits == 64 { root } else { self.b.trunc(Ty::I32, root) })
-            }
+            Some(loc) if has_memory && loc.bits >= 32 => Some(self.read_loc(loc)),
             _ => None,
         };
     }

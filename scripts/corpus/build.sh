@@ -1,5 +1,5 @@
 #!/bin/bash
-# usage: scripts/corpus/build.sh [--src DIR] [--zig ZIG] [OUT]
+# usage: scripts/corpus/build.sh [--src DIR] [--zig ZIG] [--ia32] [--ia32-clang] [OUT]
 #
 # Builds the test corpus (docs/CONTRIBUTING.md, "The corpus") into OUT (default: ./corpus of the
 # checkout), the directory FD_CORPUS then names:
@@ -12,6 +12,10 @@
 # PE (mingw CRT, with their PDB files) and Mach-O arm64 files: small/m-clang-O2, m-pe-O2.exe,
 # m-macho-arm64-O2, cpp-macho-arm64-O2, small/pdb/m-pe-O2.pdb, bin/sqlite-clang-O2,
 # sqlite-pe-O2.exe, sqlite-macho-arm64-O2, lua-pe-O2.exe, lua-macho-arm64-O2, bin/pdb/*.pdb.
+# With --ia32, build the supplementary bin/ tier: SQLite, Lua and minigzip as i386 ELF
+# (GCC with 32-bit libc development files) and, with --zig, i386 Windows PE. The existing
+# corpus names and files are untouched. --ia32-clang requires --zig and adds the three Clang
+# i386 ELF builds without building the GCC or Windows variants unless --ia32 is also passed.
 # The files under big/ are release downloads, not builds (docs/CONTRIBUTING.md lists them): the
 # script creates the directory empty.
 #
@@ -31,18 +35,29 @@ here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../.." && pwd)
 src=
 zig=
+ia32=0
+ia32_clang=0
 out=$root/corpus
 while [ $# -gt 0 ]; do
     case $1 in
         --src) src=$2; shift ;;
         --zig) zig=$2; shift ;;
-        -h|--help) sed -n '2,27p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        --ia32) ia32=1 ;;
+        --ia32-clang) ia32_clang=1 ;;
+        -h|--help) sed -n '2,/^set -euo pipefail/{ /^set -euo pipefail/d; s/^# \{0,1\}//; p; }' "$0"; exit 0 ;;
         -*) echo "build.sh: unknown option $1" >&2; exit 2 ;;
         *) out=$1 ;;
     esac
     shift
 done
-mkdir -p "$out/small/pdb" "$out/bin/pdb" "$out/big"
+if (( ia32_clang )) && [ -z "$zig" ]; then
+    echo "build.sh: --ia32-clang requires --zig" >&2
+    exit 2
+fi
+mkdir -p "$out/bin"
+if (( ! ia32 && ! ia32_clang )); then
+    mkdir -p "$out/small/pdb" "$out/bin/pdb" "$out/big"
+fi
 out=$(cd "$out" && pwd)
 work=$(mktemp -d "${TMPDIR:-/tmp}/fd-corpus.XXXXXX")
 trap 'rm -rf "$work"' EXIT
@@ -55,6 +70,7 @@ archives=(
 )
 src=${src:-$out/src}
 mkdir -p "$src"
+src=$(cd "$src" && pwd)
 for entry in "${archives[@]}"; do
     read -r name url sum <<<"$entry"
     if [ ! -f "$src/$name" ]; then
@@ -73,6 +89,70 @@ cp "$here/sqlite-main.c" sqlite-amalgamation-3540100/main.c
 
 # The file names compiled are part of the output (symbol tables): build in place, short names.
 step() { echo "building $1"; }
+
+build_lua() (
+    cd lua-5.4.7
+    library=$1
+    shift
+    files=()
+    for file in ./*.c; do
+        case $file in
+            ./ltests.c|./onelua.c) ;;
+            *) files+=("$file") ;;
+        esac
+    done
+    "$@" "${files[@]}" ${library:+"$library"}
+)
+
+build_minigzip() (
+    cd zlib-1.3.1
+    "$@" -D_LARGEFILE64_SOURCE=1 -DZ_HAVE_UNISTD_H -I. test/minigzip.c \
+        adler32.c compress.c crc32.c deflate.c gzclose.c gzlib.c gzread.c gzwrite.c infback.c \
+        inffast.c inflate.c inftrees.c trees.c uncompr.c zutil.c
+)
+
+if (( ia32 )); then
+    elf32=(gcc -m32 -O2 -fPIE -pie -Wl,--build-id=sha1)
+    step "i386 ELF binaries"
+    (
+        cd sqlite-amalgamation-3540100
+        "${elf32[@]}" -o "$out/bin/sqlite-gcc-i386-O2" main.c sqlite3.c
+    )
+    build_lua -lm "${elf32[@]}" -DLUA_USE_POSIX -o "$out/bin/lua-gcc-i386-O2"
+    build_minigzip "${elf32[@]}" -o "$out/bin/minigzip-gcc-i386-O2"
+    if [ -n "$zig" ]; then
+        pe32=("$zig" cc -target x86-windows-gnu -O2 -g0)
+        step "i386 Windows PE binaries"
+        (
+            cd sqlite-amalgamation-3540100
+            "${pe32[@]}" -o "$out/bin/sqlite-pe32-O2.exe" main.c sqlite3.c
+        )
+        build_lua "" "${pe32[@]}" -o "$out/bin/lua-pe32-O2.exe"
+        build_minigzip "${pe32[@]}" -o "$out/bin/minigzip-pe32-O2.exe"
+    fi
+fi
+
+if (( ia32_clang )); then
+    (
+        export LC_ALL=C SOURCE_DATE_EPOCH=0
+        clang32=("$zig" cc -target x86-linux-gnu.2.28 -O2 -g0 -fPIE -pie -Wl,--build-id=sha1)
+        step "Clang i386 ELF binaries"
+        (
+            cd sqlite-amalgamation-3540100
+            "${clang32[@]}" -o "$out/bin/sqlite-clang-i386-O2" main.c sqlite3.c
+        )
+        build_lua -lm "${clang32[@]}" -DLUA_USE_POSIX -o "$out/bin/lua-clang-i386-O2"
+        # Keep public APIs, such as uncompress, for source comparison.
+        build_minigzip "${clang32[@]}" -Wl,--no-gc-sections -o "$out/bin/minigzip-clang-i386-O2"
+        for binary in "$out"/bin/{sqlite,lua,minigzip}-clang-i386-O2; do
+            # Zig's bundled CRT debug sections include paths. Keep the function symbols.
+            objcopy --strip-debug --remove-section=.note.gnu.build-id "$binary"
+        done
+    )
+fi
+if (( ia32 || ia32_clang )); then
+    exit 0
+fi
 
 step small
 gcc -O2 -o "$out/small/m-gcc-O2" m.c
@@ -97,19 +177,10 @@ step "sqlite (4 optimisation levels and the distribution flags; a few minutes)"
 )
 
 step lua
-(
-    cd lua-5.4.7
-    # The interpreter: every source but the test library and the one-file build.
-    gcc -O2 -DLUA_USE_POSIX -o "$out/bin/lua-gcc-O2" $(ls ./*.c | grep -v -e ltests.c -e onelua.c) -lm
-)
+build_lua -lm gcc -O2 -DLUA_USE_POSIX -o "$out/bin/lua-gcc-O2"
 
 step minigzip
-(
-    cd zlib-1.3.1
-    gcc -O2 -D_LARGEFILE64_SOURCE=1 -DZ_HAVE_UNISTD_H -I. -o "$out/bin/minigzip-gcc-O2" test/minigzip.c \
-        adler32.c compress.c crc32.c deflate.c gzclose.c gzlib.c gzread.c gzwrite.c infback.c \
-        inffast.c inflate.c inftrees.c trees.c uncompr.c zutil.c
-)
+build_minigzip gcc -O2 -o "$out/bin/minigzip-gcc-O2"
 
 if [ -n "$zig" ]; then
     step "zig builds (clang ELF, PE with PDB, Mach-O arm64)"
@@ -127,13 +198,9 @@ if [ -n "$zig" ]; then
         mv sqlite-pe-O2.exe "$out/bin/" && mv sqlite-pe-O2.pdb "$out/bin/pdb/"
         "$zig" cc -target aarch64-macos -O2 -g0 -o "$out/bin/sqlite-macho-arm64-O2" main.c sqlite3.c
     )
-    (
-        cd lua-5.4.7
-        files=$(ls ./*.c | grep -v -e ltests.c -e onelua.c)
-        "$zig" cc -target x86_64-windows-gnu -O2 -o lua-pe-O2.exe $files
-        mv lua-pe-O2.exe "$out/bin/" && mv lua-pe-O2.pdb "$out/bin/pdb/"
-        "$zig" cc -target aarch64-macos -O2 -g0 -DLUA_USE_POSIX -o "$out/bin/lua-macho-arm64-O2" $files
-    )
+    build_lua "" "$zig" cc -target x86_64-windows-gnu -O2 -o lua-pe-O2.exe
+    mv lua-5.4.7/lua-pe-O2.exe "$out/bin/" && mv lua-5.4.7/lua-pe-O2.pdb "$out/bin/pdb/"
+    build_lua "" "$zig" cc -target aarch64-macos -O2 -g0 -DLUA_USE_POSIX -o "$out/bin/lua-macho-arm64-O2"
 fi
 
 echo

@@ -76,8 +76,8 @@ pub use check::{
     with_withdrawn_facts, withdrawn,
 };
 pub use facts::{
-    AddressKind, CallFact, EnumFact, Facts, FieldFact, Names, NoNames, ParamFact, ParamLoc, ResultFact,
-    StructFact, TypeHint, UnsetArg, ValueFact, VcallFact, VptrFact,
+    AddressKind, CallFact, ConventionLabel, EnumFact, Facts, FieldFact, Names, NoNames, ParamFact, ParamLoc,
+    ResultFact, StackArgLoad, StructFact, TypeHint, UnsetArg, ValueFact, VcallFact, VptrFact,
 };
 pub use interp::AstInterp;
 pub use lower::LowerScratch;
@@ -87,6 +87,9 @@ pub use print::PrintScratch;
 /// (`#include "fd_prelude.h"`). With it, text that uses only integer operations compiles with
 /// `gcc -fwrapv -fno-strict-aliasing`.
 pub const PRELUDE: &str = include_str!("fd_prelude.h");
+
+/// The C header for IA-32 output, including its multi-register result helper.
+pub const PRELUDE_IA32: &str = concat!(include_str!("fd_prelude.h"), "\n", include_str!("fd_prelude_ia32.h"));
 
 /// Presentation choices. None of them changes what the text means.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]

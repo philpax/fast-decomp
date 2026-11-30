@@ -287,7 +287,13 @@ impl Promoter {
             func.insert_after(load, addr);
             let shadow = i64::from(inputs.abi.shadow_space);
             let area = if slot.lo < rab + shadow { Area::Home } else { Area::Incoming };
-            out.push(StackInput { offset: slot.lo, size: slot.size(), area, load: Some(load) });
+            out.push(StackInput {
+                offset: slot.lo,
+                size: slot.size(),
+                area,
+                address_only: false,
+                load: Some(load),
+            });
             load
         } else {
             let sub = Sub::kind_only(UndefReason::Uninit as u8);

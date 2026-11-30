@@ -130,11 +130,14 @@ pub fn signature(
     want: &(dyn Fn(u32) -> bool + Sync),
     scratch: &mut Scratch,
 ) -> Signature {
+    scratch.callees.clear();
+    if image.arch() != fd_image::Arch::X86_64 {
+        return Signature::default();
+    }
     let f = program.function(id);
     scratch.blocks.clear();
     scratch.blocks.extend(f.block_ranges().map(|(s, e)| (s.0, e.0)));
     scratch.blocks.sort_unstable();
-    scratch.callees.clear();
     // The bytes the hash would cover: the blocks, overlaps once.
     let mut len = 0u64;
     let mut prev_end = 0u64;

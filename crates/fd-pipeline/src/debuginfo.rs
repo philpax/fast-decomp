@@ -3,7 +3,7 @@
 
 use std::path::{Path, PathBuf};
 
-use fd_image::{Format, Image};
+use fd_image::{Arch, Format, Image};
 use fd_names::debug::DebugInfo;
 
 /// What was found.
@@ -20,6 +20,18 @@ pub(crate) struct Loaded {
 /// user named: it must match the image, else this is an error; one found by itself that does
 /// not match is reported in the messages and not used.
 pub(crate) fn load(image: &Image, dir: Option<&Path>, pdb: Option<&Path>) -> Result<Loaded, String> {
+    if image.arch() == Arch::X86 {
+        if pdb.is_some() {
+            return Err("PDB reading is not supported on IA-32".into());
+        }
+        let debug = image.debug_info();
+        let messages = if debug.has_dwarf || debug.codeview.is_some() {
+            vec!["debug information not read: IA-32 debug metadata is not supported".into()]
+        } else {
+            Vec::new()
+        };
+        return Ok(Loaded { messages, ..Loaded::default() });
+    }
     match image.format() {
         Format::Pe => load_pdb(image, dir, pdb),
         Format::Elf if pdb.is_none() => Ok(load_dwarf(image)),

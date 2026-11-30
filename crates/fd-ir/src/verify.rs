@@ -271,6 +271,14 @@ pub fn check_inst(func: &Function, inst: Inst) -> Result<(), Rule> {
             check(unit <= 64, Rule::BadResultType)?;
             operands(is_float(src))?;
         }
+        Op::X87StoreM32 => {
+            check(ty == Ty::I64, Rule::BadResultType)?;
+            operands(ta.bits() == 80 && tb == Ty::I16 && tc == Ty::I1)?;
+        }
+        Op::X87MulM32 | Op::X87AddM32 => {
+            check(ty == Ty::I128, Rule::BadResultType)?;
+            operands(ta.bits() == 80 && tb == Ty::I32 && tc.bits() == 17)?;
+        }
         Op::Shuffle => {
             check(l != 0, Rule::BadLane)?;
             operands(ta == ty && tb == ty)?;
@@ -283,6 +291,7 @@ pub fn check_inst(func: &Function, inst: Inst) -> Result<(), Rule> {
             operands(ta == ptr)?;
         }
         Op::Store => operands(ta == ptr && tb.bits() % 8 == 0)?,
+        Op::StoreCheckedIf => operands(ta == ptr && tb == Ty::I32 && tc == Ty::I1)?,
         Op::SetReg => check(isa.reg_ty(data.reg()) == Some(ta), Rule::BadRegister)?,
         Op::Call | Op::TailCall | Op::IndirectJump => check_site(func, inst, &[ptr])?,
         Op::Unknown | Op::Return => check_site(func, inst, &[])?,
@@ -329,7 +338,7 @@ fn check_site(func: &Function, inst: Inst, fixed: &[Ty]) -> Result<(), Rule> {
     } else {
         site.writes.is_empty() && site.clobbers.is_empty()
     };
-    check(sets_ok, Rule::BadSite)?;
+    check(sets_ok && (site.return_pop == 0 || func.op(inst) == Op::Return), Rule::BadSite)?;
     let args = func.args(inst);
     let snapshot = if func.form == Form::Ssa { reads.len() } else { 0 };
     check(args.len() == fixed.len() + snapshot, Rule::BadOperandCount)?;

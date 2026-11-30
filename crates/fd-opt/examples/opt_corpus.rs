@@ -57,7 +57,13 @@ struct Summaries {
 impl CallResolver for Summaries {
     fn resolve(&self, _site: Va, target: Option<Va>, _tail: bool) -> Option<CallSpec<'_>> {
         let reads = self.reads.get(&target?.0)?;
-        Some(CallSpec { reads, writes: self.writes, clobbers: self.clobbers, noreturn: false })
+        Some(CallSpec {
+            reads,
+            writes: self.writes,
+            clobbers: self.clobbers,
+            noreturn: false,
+            normal_return: None,
+        })
     }
 }
 

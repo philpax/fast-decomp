@@ -159,6 +159,10 @@ impl Vtables {
     /// The runs of `view`, with or without the evidence of the image's metadata.
     pub fn find_with(view: &View<'_>, options: FindOptions) -> Vtables {
         let mut out = Vtables::default();
+        // The 64-bit class metadata and code evidence do not describe 32-bit tables.
+        if view.pointer_size() != 8 {
+            return out;
+        }
         let mut run_start = None;
         let mut next = 0u64;
         let push_run = |start: u64, end: u64, out: &mut Vtables| {

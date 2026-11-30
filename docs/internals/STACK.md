@@ -121,8 +121,8 @@ pointer would violate P8(b).
 A slot is promoted when all of these hold, checked in this order; the first that fails is its memory
 reason (`MemoryReason`):
 
-1. it is on the entry base (`Aligned` otherwise) and does not overlap the return address
-   (`ReturnAddress`);
+1. it is on the entry base and does not overlap the return address (`ReturnAddress`), or it is a
+   private aligned slot as described below (`Aligned` otherwise);
 2. it is at most 64 bytes and every store writes exactly the slot's range (`Shape`). Loads may read any
    part: a narrower load becomes `trunc`/`extract` of the slot's value. Partial overlaps and mixed widths
    beyond that (a struct written by fields and copied whole, an `int` read as a `long`) stay memory;
@@ -145,6 +145,14 @@ reason (`MemoryReason`):
    *floor* the slot lies entirely below every escape's floor and no escape is unbounded.
 
 "Live after a call" is the first liveness run (loads only, section "Liveness").
+
+A straight-line IA-32 leaf with one aligned base, no frame escape or unclassified access, no
+opaque or trapping operation, and a balanced return that returns no frame address may also promote
+aligned locals. First group accesses by their widened entry ranges as usual. If a whole group is below entry SP and uses only
+the aligned base, split it by exact relative overlap: alignment shifts all its accesses together.
+A split slot still needs full-width stores and must not be live at entry. A group that might
+alias an entry-base access stays in memory. This does not change call cleanup or treat the copied
+return address in an aligned frame as an incoming word.
 
 ### Why the promoted values are the memory contents
 
@@ -247,7 +255,9 @@ For each `Return` and `TailCall` and each callee-saved register of its snapshot 
 values), the register is removed from the snapshot (IR.md "Narrowing") and recorded in
 `ExitFrame::preserved`. It is *proven preserved* (`FrameInfo::preserved`) when that holds at every exit
 and the function has no `IndirectJump`. An exit is *balanced* when its stack pointer is
-`Frame(entry, return_address_bytes)` (a `Return`) or `Frame(entry, 0)` (a `TailCall`); the stack pointer
+`Frame(entry, return_address_bytes + return_pop)` (a `Return`) or `Frame(entry, 0)` (a `TailCall`).
+A direct IA-32 callee can supply a cleanup amount when all returning exits are proven and agree.
+The stack pointer
 is then removed from the snapshot. An exit that is not provably balanced keeps its stack pointer and
 gets an `unproven-stack` warning. Snapshot registers holding their own `undef.clobber` (left by a call,
 not a result) are recorded in `ExitFrame::clobbered`; the interface stage decides results. A frame
@@ -259,15 +269,15 @@ says the probe preserves `rax`; until then `rax` after the call is a `calldef` a
 ## 5. Call-site stack facts
 
 For each `Call`: `s(X)` (`CallFrame::sp`, when exact), `L(X)` (`area_end`) and the *prepared stack
-argument* candidates, per position `s(X) + shadow + 8k` below `L(X)` (`k` < 16): the store that
-reaches the call there (`reaching_stores`, reaching definitions over the outgoing area). A backward
+argument* candidates. Each position `s(X) + shadow + k * abi.stack_slot_bytes` below `L(X)`
+(`k` < 16) can name the store that reaches the call there (`reaching_stores`, reaching definitions over the outgoing area). A backward
 walk from the call over every path ends, on each path, at the first of:
 
-- a store that writes the position exactly (at most 8 bytes from its first byte): that store;
-- a store that covers part of it (an 8-byte slot written as two halves, a 16-byte vector store
-  over two positions): no candidate;
+- A store of up to eight bytes starting at the position can supply the value. On IA-32 an
+  eight-byte store spans two words and can supply one wide argument.
+- A store overlapping the position without supplying a value there leaves that position unresolved.
 - a call or unknown effect: no candidate (P8(a): a callee writes its own argument area, which
-  may include the position);
+  may include the position), except for the IA-32 proof below;
 - the entry: no candidate.
 
 The position has a candidate when every path ends at the same store, which then dominates the
@@ -282,9 +292,27 @@ store); `StackArg::only_argument` says the slot is never loaded and no escaping 
 points into it, so the store would be dead if it were no argument. A slot live after the call
 (read again) is above `L(X)`: by P8(a) no argument of it.
 
-A call whose stack pointer is no frame offset (after `alloca`: `sub rsp, rax`) has relative
-positions (`CallFrame::relative`): the offsets `shadow + 8k` from the value of its stack pointer,
-written by stores addressed from that same value (`[v + 0x20]`); the stores stay in the text there.
+On IA-32, one intervening returning direct call at the **same exact stack offset** can be crossed
+within the consumer's block. The caller must have no frame escapes, unclassified accesses or opaque
+intrinsics, and the argument words must lie below caller entry SP. The intervening call must have a
+proven machine summary of a balanced, zero-pop leaf (`Summary::stack_neutral_leaf`). Its body,
+checked before frame promotion, accesses its stack only below its own entry SP, has no other stores
+or opaque effects, and does not escape a stack-derived address (including in a return register).
+The return-address push and all its stack accesses are then below the pending words, and none of
+those words are popped (P4/P8).
+Reads through non-frame pointers cannot observe the pending private words (P6). Neither a read
+extent of zero nor a cleanup amount of zero alone proves this: a callee could write an incoming
+word without ever reading it, or use a pointer into an escaped caller frame. Missing or weaker
+facts leave the call barrier in place. This exception does not apply to x64, tail calls or the
+relative-position walk.
+
+A call without an exact entry stack offset (for example after `alloca`) has relative positions
+(`CallFrame::relative`): the offsets `shadow + k * abi.stack_slot_bytes` from the call's stack
+pointer. On IA-32, constant displacements from a shared SSA base also prove relative positions
+(e.g. `[v - 4]` at a call with `esp = v - 8`). The IA-32 relative walk stays in the call's own
+block and stops at an effect or a store whose address cannot be proved relative to the same
+base. It neither infers an entry offset nor determines what the callee pops. The relative stores
+stay in the text.
 
 These stores stay in the IR (they are observable by the rule of section 3). The interface stage
 decides which are arguments.
@@ -303,7 +331,7 @@ caller's stack arguments (139 on OpenTTD).
 
 For each `TailCall` made at the entry stack pointer (`FrameInfo::tail_calls`): the callee's stack
 arguments are the function's own incoming argument slots (`entry_sp + return_address_bytes + shadow +
-8k`), so the record is that of a call made one return address higher, and its candidates are found
+k * abi.stack_slot_bytes`), so the record is that of a call made one return address higher, and its candidates are found
 by the same walk: a slot the function did not write still holds its
 own incoming argument, which the interface stage prints from the slot's entry load
 (`sub_140972250(v10, v11, a3, a4, v6, v7); return;` for MSVC's stores into `[rsp+0x28]` and
@@ -318,6 +346,18 @@ in `[8, 0x28)` are the home area, where unoptimised code spills its register arg
 this function once written. A promoted input slot read before any store gets the canonical entry load of
 section 3, listed in `FrameInfo::inputs` with offset, width, area and that load (`StackInput::load`); a
 memory input slot live at entry is listed with no load (its loads stay where they are).
+
+On IA-32 an exact incoming address passed to a call can expose a word without a direct load. A
+backward walk checks which bytes of its containing four-byte word can still hold their entry value
+at the escape. If a reachable path has such bytes and no existing input overlaps the word, the
+interface shows a `likely` parameter. This binds the address to caller-supplied storage without
+claiming to know the callee's access width. A definite overwrite on every path needs no input.
+
+When a join loses the exact address of an IA-32 load, a bounded replay of individual entry prefixes
+can witness a read of the first incoming word. The same prefix must supply both the exact address and
+an untouched word: calls, opaque effects and stores that may overlap it stop the replay. The join
+itself is not reclassified. This gives a `likely` parameter, not a read extent or a stack cleanup
+fact. A direct caller can show the word only when a definite local store prepares it; the store stays.
 
 ## 7. Stack protector (`canary.rs`)
 
@@ -365,7 +405,7 @@ Plain data, cleared and refilled per function; instruction ids refer to the func
 | `stack_args` | prepared stack argument candidates: `offset`, `size`, stored `value`, the `store` (kept) |
 | `inputs` | stack inputs: `offset`, `size`, `area`, canonical `load` (promoted) or `None` (memory) |
 | `canary` | `offset`, `checks` removed, `source`, `mask` |
-| `premises` | `call_frame` (P4/P8(a): slots promoted in a function with calls), `compiler_slots` (P8(b): saved slots promoted with an escape or a call), `escape_floor` (P8(c), floor rule used), `protector` (P9) |
+| `premises` | `call_frame` (P4/P8(a): promotion in a function with calls, or an IA-32 argument reaches across a call), `compiler_slots` (P8(b): saved slots promoted with an escape or a call), `escape_floor` (P8(c), floor rule used), `protector` (P9) |
 | `diagnostics` | `unproven-stack` warnings for unbalanced exits |
 
 `StackStats` counts accesses promoted / memory / unclassified, slots, loads replaced, stores removed and
@@ -480,8 +520,8 @@ not the default (section 2).
 - Escapes are flow-insensitive: a local whose address escapes after its last use stays memory.
 - No slot model inside a slot: a struct with field stores and a whole-copy load stays memory, as does a
   slot written narrower than it is read.
-- Aligned-base slots (realigned frames) are classified, never promoted; a frame address stored to a slot
-  and reloaded (gcc's DRAP in realigned `main`) is an escape.
+- Aligned-base slots outside the private IA-32 leaf case above stay in memory; a frame address stored
+  to a slot and reloaded (gcc's DRAP in realigned `main`) is an escape.
 - A canary is recognised only in the shapes of section 7; a protector with a canary slot whose address
   escapes stays.
 - MSVC's `__security_check_cookie` is removed when the pipeline supplies its register effect (by

@@ -6,11 +6,14 @@ mod canary;
 mod classify;
 mod exits;
 mod frame;
+mod incoming;
 mod live;
 mod promote;
 mod slots;
 
 use fd_ir::{AbiDesc, Cfg, DomTree, Function, Op};
+
+use crate::interface::CalleeFacts;
 
 pub use canary::{CanaryFacts, CanarySource};
 pub use frame::{
@@ -18,7 +21,8 @@ pub use frame::{
     SlotKind, StackArg, StackInput,
 };
 
-use classify::Classifier;
+pub(crate) use classify::{Classifier, Val};
+pub(crate) use exits::{confirm_first_stack_store, local_stack_top_store};
 use slots::{Decision, Scan};
 
 /// How far an escaped frame address may reach (premise P8(c), STACK.md section 2).
@@ -46,6 +50,7 @@ pub struct StackScratch {
     dom: DomTree,
     classifier: Classifier,
     scan: Scan,
+    incoming: incoming::IncomingScratch,
     live: live::Liveness,
     promoter: promote::Promoter,
     canary: canary::CanaryScratch,
@@ -94,14 +99,15 @@ pub fn analyze_stack(
     let t = fd_core::phase!("stack.cfg");
     scratch.cfg.compute(func);
     drop(t);
-    analyze_stack_with_cfg(func, abi, ctx, out, scratch)
+    analyze_stack_with_cfg(func, abi, ctx, None, out, scratch)
 }
 
-/// [`analyze_stack`] when `scratch.cfg` is already the control-flow graph of `func`.
+/// [`analyze_stack`] when `scratch.cfg` already describes `func` and callee facts may be available.
 pub(crate) fn analyze_stack_with_cfg(
     func: &mut Function,
     abi: &AbiDesc,
     ctx: &StackContext,
+    callees: Option<&dyn CalleeFacts>,
     out: &mut FrameInfo,
     scratch: &mut StackScratch,
 ) -> StackStats {
@@ -117,6 +123,8 @@ pub(crate) fn analyze_stack_with_cfg(
     let t = fd_core::phase!("stack.scan");
     s.scan.run(func, &s.cfg, abi, &s.classifier.vals, &out.aligned_bases);
     s.scan.build_slots();
+    // Record the footprint before removing any stores or calls.
+    out.local_stack_leaf = local_stack_leaf(func, abi, s);
     drop(t);
     let t = fd_core::phase!("stack.canary");
     if let Some(removed) = canary::remove(func, abi, &ctx.canary, &s.classifier.vals, &s.scan, &mut s.canary)
@@ -132,6 +140,9 @@ pub(crate) fn analyze_stack_with_cfg(
         s.scan.build_slots();
     }
     drop(t);
+    if private_aligned_leaf(func, abi, s, out) {
+        s.scan.refine_private_aligned_slots();
+    }
     let shadow = i64::from(abi.shadow_space);
     let t = fd_core::phase!("stack.live");
     s.live.run(func, &s.cfg, &s.scan, shadow);
@@ -146,6 +157,8 @@ pub(crate) fn analyze_stack_with_cfg(
         || s.scan.sites.iter().any(|site| {
             site.kind != slots::SiteKind::IndirectJump && !matches!(site.sp, slots::SpAt::Known { .. })
         });
+    let first_stack_read_witness =
+        s.incoming.first_read_witness(func, &s.cfg, abi, &s.scan, &s.classifier.vals);
     let promoting =
         s.scan.slots.iter().any(|slot| matches!(slot.decision, Decision::Promote | Decision::Saved(_)));
     if promoting {
@@ -165,9 +178,68 @@ pub(crate) fn analyze_stack_with_cfg(
     exits::narrow_exits(func, &s.cfg, abi, &s.classifier.vals, &s.scan, out, &mut s.exits);
     stats.changed |= out.exits.len() > before
         && out.exits.iter().any(|e| !e.preserved.is_empty() || e.balance == Balance::Balanced);
-    exits::call_facts(func, &s.cfg, abi, &s.scan, &s.live, out, &mut s.exits);
+    exits::call_facts(func, &s.cfg, abi, callees, &s.scan, &s.live, out, &mut s.exits);
     describe(func, abi, ctx.escape_rule, &s.scan, &s.live, out, &mut stats);
+    s.incoming.add_address_inputs(func, &s.cfg, abi, &s.scan, &mut out.inputs);
+    out.first_stack_read_witness = first_stack_read_witness;
+    out.inputs.sort_unstable_by_key(|input| input.offset);
     stats
+}
+
+/// Prove a leaf cannot touch its caller's private frame via its own stack pointer or expose an
+/// address derived from it. Non-stack loads are covered by P6 in a non-escaped caller; only
+/// exact stores below entry SP are allowed.
+fn local_stack_leaf(func: &Function, abi: &AbiDesc, s: &StackScratch) -> bool {
+    func.isa().ptr_bits == 32
+        && abi.shadow_space == 0
+        && !s.scan.sites.is_empty()
+        && s.scan.sites.iter().all(|site| site.kind == slots::SiteKind::Return)
+        && s.scan.escapes.is_empty()
+        && s.scan.unclassified == 0
+        && s.scan.accesses.iter().all(|a| a.base == 0 && a.hi <= 0)
+        && s.cfg.rpo().iter().all(|&block| {
+            func.block_insts(block).all(|inst| match func.op(inst) {
+                Op::Store => s.scan.access(inst).is_some(),
+                // The ordinary escape scan ignores Return snapshots. A returned stack
+                // address could alias the caller's frame even after the call completes.
+                Op::Return => func
+                    .site_reads(func.inst(inst).site())
+                    .iter()
+                    .zip(func.args(inst))
+                    .all(|(&reg, arg)| reg == abi.sp || !s.classifier.vals[arg.index()].is_stack()),
+                Op::Load | Op::Jump | Op::Branch | Op::Switch => true,
+                op => op.is_pure() && !op.may_trap(),
+            })
+        })
+}
+
+/// Restrict precise aligned-slot grouping to a straight-line IA-32 leaf with no observer of its
+/// frame except ordinary loads and stores, and a return through the original stack anchor.
+fn private_aligned_leaf(func: &Function, abi: &AbiDesc, s: &StackScratch, out: &FrameInfo) -> bool {
+    if func.isa().ptr_bits != 32
+        || out.aligned_bases.len() != 1
+        || s.cfg.rpo().len() != 1
+        || !s.scan.escapes.is_empty()
+        || s.scan.unclassified != 0
+    {
+        return false;
+    }
+    let [ret] = s.scan.sites.as_slice() else { return false };
+    if ret.kind != slots::SiteKind::Return {
+        return false;
+    }
+    let site = func.inst(ret.inst).site();
+    let expected = i64::from(abi.return_address_bytes) + i64::from(func.site(site).return_pop);
+    ret.sp.exact() == Some(expected)
+        && func
+            .site_reads(site)
+            .iter()
+            .zip(func.args(ret.inst))
+            .all(|(&reg, arg)| reg == abi.sp || !s.classifier.vals[arg.index()].is_stack())
+        && func.block_insts(func.entry()).all(|inst| {
+            let op = func.op(inst);
+            matches!(op, Op::Load | Op::Store | Op::Return) || (op.is_pure() && !op.may_trap())
+        })
 }
 
 /// The promotion decision of every slot, in the order of STACK.md section 3.
@@ -185,7 +257,11 @@ fn decide(
     let floor = scan.escapes.iter().try_fold(i64::MAX, |low, e| e.floor.map(|f| low.min(f)));
     for i in 0..scan.slots.len() {
         let slot = scan.slots[i];
-        let decision = if slot.base != Some(0) {
+        let aligned_ready = scan.is_refined_aligned(slot) && !live.live_in(func.entry(), i as u32);
+        let decision = if scan.unclassified_checked_write || slot.checked_write {
+            // Checked stores can fault or leave the old value in memory.
+            Decision::Memory(MemoryReason::CheckedWrite)
+        } else if slot.base != Some(0) && !aligned_ready {
             Decision::Memory(MemoryReason::Aligned)
         } else if slot.lo < rab && slot.hi > 0 {
             Decision::Memory(MemoryReason::ReturnAddress)
@@ -235,6 +311,13 @@ fn saved_register(func: &Function, abi: &AbiDesc, scan: &Scan, slot: u32) -> Opt
 /// one) writes `EntryReg r` of one callee-saved register `r` of the slot's width.
 pub(crate) fn save_shaped(func: &Function, abi: &AbiDesc, scan: &Scan, slot: u32) -> Option<fd_ir::RegId> {
     let data = scan.slots.get(slot as usize)?;
+    // Precise aligned slots do not need P8(b); prove the restore by promotion, not by shape alone.
+    if scan.is_refined_aligned(*data) {
+        return None;
+    }
+    if scan.unclassified_checked_write || data.checked_write {
+        return None;
+    }
     let mut reg = None;
     for access in scan.slot_accesses(slot).filter(|a| a.store) {
         let value = func.inst(func.args(access.inst)[1]);
@@ -321,7 +404,13 @@ fn describe(
         out.slots.insert(at, slot);
     }
     for arg in &out.stack_args {
-        let Some(slot) = scan.slot_at(arg.offset) else { continue };
+        let slot = if abi.stack_slot_bytes == 4 {
+            // The argument offset can be call-relative when the entry stack height is unknown.
+            scan.access(arg.store).filter(|a| a.base == 0).map(|a| a.slot)
+        } else {
+            scan.slot_at(arg.offset)
+        };
+        let Some(slot) = slot else { continue };
         let lo = scan.slots[slot as usize].lo;
         if let Some(s) = out.slots.iter_mut().find(|s| s.base == Base::Entry && s.offset == lo) {
             s.outgoing = true;
@@ -357,14 +446,14 @@ fn describe(
                 offset: data.lo,
                 size: data.size(),
                 area: area(data.lo, rab, shadow),
+                address_only: false,
                 load: None,
             });
         }
     }
-    out.inputs.sort_unstable_by_key(|input| input.offset);
     let calls = out.calls.iter().any(|c| func.inst_block(c.inst).is_some());
     let promoted = stats.slots_promoted + stats.slots_saved > 0;
-    out.premises.call_frame = promoted && calls;
+    out.premises.call_frame |= promoted && calls;
     out.premises.compiler_slots = stats.slots_saved > 0 && (out.escaped || calls);
     out.premises.escape_floor = rule == EscapeRule::Floor && out.escaped && stats.slots_promoted > 0;
 }

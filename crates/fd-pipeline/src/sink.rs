@@ -267,8 +267,16 @@ impl Sink for MemorySink {
     }
 }
 
-/// The name of the C header every export ships with ([`fd_emit::PRELUDE`]).
+/// The name of the C header every export ships with.
 pub const PRELUDE_FILE: &str = "fd_prelude.h";
+
+fn write_prelude(path: &Path, session: &Session) -> io::Result<()> {
+    let header = match session.image().arch() {
+        fd_image::Arch::X86 => fd_emit::PRELUDE_IA32,
+        _ => fd_emit::PRELUDE,
+    };
+    fs::write(path, header)
+}
 
 /// The header of a directory export that declares the image's structures (TYPES.md).
 pub const TYPES_FILE: &str = "types.h";
@@ -411,7 +419,7 @@ impl Sink for DirSink {
             )?;
         }
         index.flush()?;
-        fs::write(self.root.join(PRELUDE_FILE), fd_emit::PRELUDE)?;
+        write_prelude(&self.root.join(PRELUDE_FILE), session)?;
         let mut diag = BufWriter::new(File::create(self.root.join("diagnostics.tsv"))?);
         write_diagnostics(&mut diag, session, diagnostics)?;
         diag.flush()?;
@@ -566,7 +574,7 @@ impl Sink for FileSink {
         }
         header.push('\n');
         if self.path.file_name().is_some_and(|name| name != PRELUDE_FILE) {
-            fs::write(self.path.with_file_name(PRELUDE_FILE), fd_emit::PRELUDE)?;
+            write_prelude(&self.path.with_file_name(PRELUDE_FILE), session)?;
         }
         out.write_all(header.as_bytes())?;
         out.write_all(self.declarations.as_bytes())?;

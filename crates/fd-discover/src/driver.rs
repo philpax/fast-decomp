@@ -362,9 +362,10 @@ impl<'a, I: Isa> Driver<'a, I> {
                 HintSource::EhFrame if hint.flags.contains(HintFlags::STUBS) => continue,
                 HintSource::Pdata | HintSource::EhFrame if fragment => Evidence::Weak,
                 HintSource::Pdata | HintSource::EhFrame => Evidence::Hinted,
-                HintSource::FunctionStarts | HintSource::CfGuard | HintSource::IfuncResolver => {
-                    Evidence::Strong
-                }
+                HintSource::FunctionStarts
+                | HintSource::CfGuard
+                | HintSource::IfuncResolver
+                | HintSource::Pe32CxxUnwind => Evidence::Strong,
                 HintSource::Symbol => continue,
             };
             self.add_function(rva, Source::UnwindHint, evidence);
@@ -446,28 +447,35 @@ impl<'a, I: Isa> Driver<'a, I> {
     }
 
     /// Collects the executable addresses stored in data: the targets of relocated pointers, or,
-    /// in an image without relocations, every aligned 8-byte word of non-executable file-backed
-    /// memory whose value is an executable address.
+    /// in an image without relocations, every aligned pointer-sized word of non-executable
+    /// file-backed memory whose value is an executable address.
     fn find_pointer_targets(&mut self) {
-        let ctx = &self.ctx;
-        let image = ctx.image;
-        let mut targets: Vec<u32> = if ctx.absolute {
-            image
+        fn raw_targets<const N: usize>(ctx: &Ctx<'_>, decode: impl Fn([u8; N]) -> u64 + Sync) -> Vec<u32> {
+            ctx.image
                 .mappings()
                 .par_iter()
-                .filter(|m| !m.perm.executable() && m.file_size >= 8)
+                .filter(|m| !m.perm.executable() && m.file_size >= N as u64)
                 .flat_map_iter(|m| {
-                    let bytes = image.bytes_from(m.va).unwrap_or(&[]);
-                    let skew = (m.va.wrapping_neg() & 7) as usize;
+                    let bytes = ctx.image.bytes_from(m.va).unwrap_or(&[]);
+                    let skew = (m.va.wrapping_neg() & (N as u64 - 1)) as usize;
                     bytes
                         .get(skew..)
                         .unwrap_or(&[])
-                        .as_chunks::<8>()
+                        .as_chunks::<N>()
                         .0
                         .iter()
-                        .filter_map(|word| ctx.space.code_rva(u64::from_le_bytes(*word)))
+                        .filter_map(|word| ctx.space.code_rva(decode(*word)))
                 })
                 .collect()
+        }
+        let ctx = &self.ctx;
+        let image = ctx.image;
+        let mut targets: Vec<u32> = if ctx.absolute {
+            if image.pointer_size() == 4 {
+                raw_targets(ctx, |word| u64::from(u32::from_le_bytes(word)))
+            } else {
+                raw_targets(ctx, u64::from_le_bytes)
+            }
         } else {
             image.pointer_slots().par_iter().filter_map(|slot| ctx.space.code_rva(slot.target)).collect()
         };
@@ -478,6 +486,10 @@ impl<'a, I: Isa> Driver<'a, I> {
 
     fn address_taken(&self, rva: u32) -> bool {
         self.pointer_targets.binary_search(&rva).is_ok() || self.code_refs.contains(&rva)
+    }
+
+    pub(crate) fn address_taken_targets(&self) -> impl Iterator<Item = u32> + '_ {
+        self.pointer_targets.iter().chain(self.code_refs.iter()).copied()
     }
 
     // ---- exploration and consistency ---------------------------------------------------------
@@ -1086,8 +1098,7 @@ impl<'a, I: Isa> Driver<'a, I> {
                     && !ctx.entries.get(*rva)
                     && !self.junk.get(*rva)
             };
-            let mut candidates: Vec<u32> =
-                self.pointer_targets.iter().chain(self.code_refs.iter()).copied().filter(open).collect();
+            let mut candidates: Vec<u32> = self.address_taken_targets().filter(open).collect();
             candidates.sort_unstable();
             candidates.dedup();
             candidates.retain(|&rva| {

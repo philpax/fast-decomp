@@ -87,7 +87,7 @@ pub struct IsaDesc {
 impl IsaDesc {
     #[inline]
     pub fn reg(&self, reg: RegId) -> Option<&RegDesc> {
-        self.regs.get(reg.index())
+        self.regs.get(reg.index()).filter(|r| !r.name.is_empty())
     }
 
     /// The register's type; `None` for an id outside the table.
@@ -102,7 +102,7 @@ impl IsaDesc {
     }
 
     pub fn reg_by_name(&self, name: &str) -> Option<RegId> {
-        self.regs.iter().position(|d| d.name == name).map(|i| RegId(i as u16))
+        self.regs.iter().position(|d| !d.name.is_empty() && d.name == name).map(|i| RegId(i as u16))
     }
 
     pub fn intrinsic_by_name(&self, name: &str) -> Option<u32> {
@@ -227,6 +227,8 @@ pub struct AbiDesc {
     pub call_clobbers: RegSet,
     /// Stack alignment at a call instruction, in bytes.
     pub stack_align: u32,
+    /// Granularity of ordinary stack argument placement, in bytes.
+    pub stack_slot_bytes: u32,
     /// Size of the return address the call instruction pushes (x86-64: 8; 0 with a link register).
     pub return_address_bytes: u32,
     /// The register that holds the return address at function entry (AArch64 `x30`), if any.
@@ -333,6 +335,7 @@ pub mod test_isa {
         red_zone: 0,
         call_clobbers: RegSet::from_regs(&[R0, R1, R2, R3, ZF, CF, SF, OF, V0, V1, V2, V3]),
         stack_align: 16,
+        stack_slot_bytes: 8,
         return_address_bytes: 8,
         link: None,
         entry_values: &[],

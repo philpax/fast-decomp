@@ -80,7 +80,8 @@ pub(super) fn unify_fields(func: &Function, s: &mut TypeScratch) -> u32 {
         keys.clear();
         for i in 0..s.accesses.len() {
             let a = s.accesses[i];
-            if a.stride != 0 || a.bits != 64 || is_const(func, a.value) {
+            if a.stride != 0 || u32::from(a.bits) != u32::from(func.isa().ptr_bits) || is_const(func, a.value)
+            {
                 continue;
             }
             if s.flags_of(a.value) & (POINTER | PTR_LIKELY) == 0 {
@@ -199,7 +200,7 @@ pub(super) fn views(func: &Function, abi: &AbiDesc, ctx: &TypeContext, s: &mut T
             continue;
         }
         let flags = s.flags[root as usize];
-        let (vt, _) = decide(flags, 64);
+        let (vt, _) = decide(flags, u32::from(func.isa().ptr_bits), u32::from(func.isa().ptr_bits));
         if vt.kind != Kind::Ptr || flags & ORIGIN == 0 && flags & RETURNED == 0 {
             continue;
         }
@@ -391,9 +392,12 @@ fn push_view(
             let b = group[j];
             let value_root = find(&mut s.parent, b.value.as_u32());
             let vf = if is_const(func, b.value) { 0 } else { s.flags[value_root as usize] };
-            let (mut vk, _) = decide(vf, u32::from(b.bits));
+            let (mut vk, _) = decide(vf, u32::from(b.bits), u32::from(func.isa().ptr_bits));
             // A constant address stored there (a vtable, a global's address): a pointer.
-            if b.write && b.bits == 64 && is_const_address(func, ctx, b.value) {
+            if b.write
+                && u32::from(b.bits) == u32::from(func.isa().ptr_bits)
+                && is_const_address(func, ctx, b.value)
+            {
                 vk.kind = Kind::Ptr;
             }
             if vk.kind != Kind::Unknown {
@@ -405,7 +409,10 @@ fn push_view(
             } else {
                 field.read = true;
             }
-            if b.bits == 64 && !is_const(func, b.value) && vf & (POINTER | PTR_LIKELY) != 0 {
+            if u32::from(b.bits) == u32::from(func.isa().ptr_bits)
+                && !is_const(func, b.value)
+                && vf & (POINTER | PTR_LIKELY) != 0
+            {
                 sh.pointees.push((out.fields.len() as u32, value_root));
             }
             j += 1;
@@ -487,7 +494,9 @@ fn fits(ctx: &TypeContext, tag: Tag, group: &[Access]) -> bool {
 fn stored_class(func: &Function, ctx: &TypeContext, group: &[Access]) -> Option<u32> {
     let classes = ctx.classes?;
     let mut best: Option<u32> = None;
-    for a in group.iter().filter(|a| a.write && a.offset == 0 && a.bits == 64 && a.stride == 0) {
+    for a in group.iter().filter(|a| {
+        a.write && a.offset == 0 && u32::from(a.bits) == u32::from(func.isa().ptr_bits) && a.stride == 0
+    }) {
         let Some(class) = func.const_u64(a.value).and_then(|c| classes.vtable_class(c)) else { continue };
         best = match best {
             None => Some(class),
@@ -504,7 +513,7 @@ fn stored_class(func: &Function, ctx: &TypeContext, group: &[Access]) -> Option<
 fn is_const_address(func: &Function, ctx: &TypeContext, value: Inst) -> bool {
     let Some(address) = ctx.address else { return false };
     match func.const_u64(value) {
-        Some(c) if c != 0 && func.ty(value).bits() == 64 => address(func.inst_va(value), c),
+        Some(c) if c != 0 && func.ty(value) == func.isa().ptr_ty() => address(func.inst_va(value), c),
         _ => false,
     }
 }

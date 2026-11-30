@@ -99,6 +99,38 @@ fn folds_operations_on_constants() {
 }
 
 #[test]
+fn x87mulm32_folds_exact_products_and_keeps_uncertainty_markers() {
+    rule(
+        "v0:80 = const 0x3fff8000000000000000; v1:32 = const 0x3fc00000; v2:17 = const 0x37f; v3:128 = x87mulm32 v0, v1, v2; return [v0=v3]",
+        "v0:128 = const 0x100003fffc000000000000000; return [v0=v0]",
+    );
+    rule(
+        "v0:80 = const 0xbfff8000000000000000; v1:32 = const 0x3fc00000; v2:17 = const 0x17f; v3:128 = x87mulm32 v0, v1, v2; return [v0=v3]",
+        "v0:128 = const 0x3000080000000000000000000; return [v0=v0]",
+    );
+    rule(
+        "v0:80 = const 0xffffc000010000000000; v1:32 = const 0x7fc00001; v2:17 = const 0x37f; v3:128 = x87mulm32 v0, v1, v2; return [v0=v3]",
+        "v0:128 = const 0x500007fffc000000000000000; return [v0=v0]",
+    );
+}
+
+#[test]
+fn x87addm32_folds_exact_cancellation_and_keeps_uncertainty_markers() {
+    rule(
+        "v0:80 = const 0xbfff8000000000000000; v1:32 = const 0x3f800000; v2:17 = const 0x57f; v3:128 = x87addm32 v0, v1, v2; return [v0=v3]",
+        "v0:128 = const 0x1000080000000000000000000; return [v0=v0]",
+    );
+    rule(
+        "v0:80 = const 0xbfff8000000000000000; v1:32 = const 0x3f000000; v2:17 = const 0x17f; v3:128 = x87addm32 v0, v1, v2; return [v0=v3]",
+        "v0:128 = const 0x3000080000000000000000000; return [v0=v0]",
+    );
+    rule(
+        "v0:80 = const 0xffffc000010000000000; v1:32 = const 0x7fc00001; v2:17 = const 0x37f; v3:128 = x87addm32 v0, v1, v2; return [v0=v3]",
+        "v0:128 = const 0x500007fffc000000000000000; return [v0=v0]",
+    );
+}
+
+#[test]
 fn does_not_fold_a_trapping_division_or_an_undef() {
     kept("v0:64 = const 1; v1:64 = const 0; v2:64 = udiv v0, v1; return [r0=v2]");
     // `sdiv MIN, -1` traps as well.

@@ -145,6 +145,13 @@ b0:
   v131 = intrinsic rdtsc()
   v132:64 = result v131, 0
   v133 = intrinsic crc32(v129, v49)
+  v134:80 = const 0x3fff8000000000000000
+  v135:16 = const 0x037f
+  v136:64 = x87storem32 v134, v135, v36
+  v137:17 = concat v36, v135
+  v138:128 = x87mulm32 v134, v46, v137
+  v139:128 = x87addm32 v134, v46, v137
+  storecheckedif v0, v129, v36 ; @0x401028
   trapif.de v36
   trapif.of v37
   branch v38, b1, b2

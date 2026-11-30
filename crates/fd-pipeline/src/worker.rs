@@ -13,7 +13,9 @@ use std::sync::OnceLock;
 use std::time::Instant;
 
 use fd_analysis::check::{FrameCheckOptions, FrameChecker};
-use fd_analysis::interface::{Evidence, InterfaceContext, ParamShape, ResultDemands, written_registers};
+use fd_analysis::interface::{
+    Callee, CalleeFacts, Evidence, InterfaceContext, ParamShape, ResultDemands, written_registers,
+};
 use fd_analysis::stack::{Base, EscapeRule, SlotKind};
 use fd_analysis::types::TypeContext;
 use fd_analysis::{AnalysisScratch, analyze_interface_stage, analyze_stack_stage, analyze_types_stage};
@@ -21,7 +23,7 @@ use fd_core::{BlockEnd, DiagCode, Diagnostic, FuncGraph, FuncGraphBuilder, Sever
 use fd_discover::FuncId;
 use fd_emit::{AstChecker, EmitInput, EmitOptions, EmitScratch, Facts};
 use fd_image::Bytes;
-use fd_ir::{Cfg, DomTree, Function, Op, RegSet, Verifier, Violation};
+use fd_ir::{Cfg, DomTree, Function, IsaDesc, Op, RegSet, Verifier, Violation};
 use fd_opt::equiv::{EquivChecker, EquivOptions};
 use fd_opt::{OptScratch, build_ssa_with, optimize_with};
 use fd_structure::{
@@ -30,6 +32,7 @@ use fd_structure::{
 use fd_x86::{LiftOptions, LiftScratch};
 
 use crate::cnames::{EmitNames, Mnemonics};
+use crate::conventions::Conventions;
 use crate::data::{self, Constants, DataCtx};
 use crate::facts::{
     ClassCtx, FactBuffers, Lists, detach_calls, detach_enums, detach_fields, detach_named, detach_params,
@@ -126,7 +129,7 @@ pub struct FuncOutput<'w> {
     /// (`CallArgs::extra_passed`, `extra_constant`, `extra_prepared`, `extra_set_again`, `extra_forwards` in two
     /// halves); empty when the analysis did not
     /// run.
-    pub uses: &'w [(Va, [Use; 2], [u16; 6])],
+    pub uses: &'w [(Va, [Use; 3], [u16; 6])],
     /// Per direct call of a callee the analysis had no summary of (a member of the function's
     /// own call-graph component): the target, the argument slots of the guessed list, the slots
     /// that hold the function's own entry value of that register, and whether the text shows
@@ -141,6 +144,7 @@ pub struct FuncOutput<'w> {
     pub addresses: &'w [u64],
     /// The function's result is a `likely` value that return demand may change.
     pub demand_sensitive: Option<u8>,
+    pub(crate) pair_dependencies: &'w [Va],
     /// The type stage's facts (TYPES.md), for the whole-program merge; `None` when the analysis
     /// did not run.
     pub types: Option<&'w fd_analysis::types::Types>,
@@ -150,6 +154,7 @@ pub struct FuncOutput<'w> {
     pub vcalls: &'w [fd_data::VcallSite],
     /// The emitter's facts of the text (its parameters and result as printed).
     pub(crate) facts: &'w FactBuffers,
+    pub(crate) conventions: &'w Conventions,
     /// The tags the function anchored to the project's structures (`docs/reference/PROJECT.md`), and the
     /// recovered fields its text declares in their gaps: (structure, offset, bits, float).
     pub(crate) user_tags: &'w [(fd_analysis::types::Tag, fd_project::ctype::RecordId)],
@@ -217,10 +222,11 @@ pub struct Worker {
     /// The registers the lifted function may write (`fd_analysis::interface::written_registers`).
     written: RegSet,
     fact_buffers: FactBuffers,
+    conventions: Conventions,
     /// The frame ranges only the function's own accesses reach (`Facts::private_frame`).
     private_frame: Vec<(i64, u32)>,
     decl: crate::typedecl::DeclScratch,
-    uses: Vec<(Va, [Use; 2], [u16; 6])>,
+    uses: Vec<(Va, [Use; 3], [u16; 6])>,
     guesses: Vec<Guess>,
     vcall_uses: Vec<(u64, [Use; 2])>,
     demand_sensitive: Option<u8>,
@@ -314,22 +320,27 @@ impl Default for Worker {
 
 impl Worker {
     pub fn new() -> Worker {
+        Worker::with_isa(&fd_x86::ISA)
+    }
+
+    pub(crate) fn with_isa(isa: &'static IsaDesc) -> Worker {
         Worker {
             builder: FuncGraphBuilder::new(),
             graph: FuncGraph::new(),
             lift: LiftScratch::new(),
-            func: Function::new(&fd_x86::ISA),
-            lifted: Function::new(&fd_x86::ISA),
-            spare: Function::new(&fd_x86::ISA),
+            func: Function::new(isa),
+            lifted: Function::new(isa),
+            spare: Function::new(isa),
             opt: OptScratch::new(),
             analysis: AnalysisScratch::new(),
             analysis_stats: fd_analysis::AnalysisStats::default(),
             facts: fd_analysis::Facts::default(),
             frame_checker: FrameChecker::new(),
-            optimized: Function::new(&fd_x86::ISA),
+            optimized: Function::new(isa),
             resolver: ResolverBuffers::default(),
             written: RegSet::EMPTY,
             fact_buffers: FactBuffers::default(),
+            conventions: Conventions::default(),
             private_frame: Vec::new(),
             decl: Default::default(),
             uses: Vec::new(),
@@ -391,7 +402,7 @@ impl Worker {
         let virtual_args = std::mem::take(&mut self.virtual_args);
         let flow_values = std::mem::take(&mut self.flow_values);
         let user_tags = std::mem::take(&mut self.user_tags);
-        *self = Worker::new();
+        *self = Worker::with_isa(self.func.isa());
         self.carried_unlifted = carried;
         self.virtual_args = virtual_args;
         self.flow_values = flow_values;
@@ -497,10 +508,16 @@ impl Worker {
             vcall_uses: if ok { &self.vcall_uses } else { &[] },
             addresses: if ok { &self.facts.interface.addresses } else { &[] },
             demand_sensitive: self.demand_sensitive.filter(|_| ok),
+            pair_dependencies: if ok && self.analyzed {
+                &self.facts.interface.pair_dependencies
+            } else {
+                &[]
+            },
             types: (ok && self.analyzed).then_some(&self.facts.types),
             data_uses: if ok { &self.data_uses } else { &[] },
             vcalls: if ok { &self.vcall_sites } else { &[] },
             facts: &self.fact_buffers,
+            conventions: &self.conventions,
             user_tags: if ok && self.anchored { &self.published_anchors } else { &[] },
             user_gaps: &self.fact_buffers.user.gaps,
             anchor_record: (ok && self.analyzed && self.anchored).then_some(&self.anchor_record),
@@ -521,6 +538,7 @@ impl Worker {
         self.vcall_sites.clear();
         self.vcall_uses.clear();
         self.diagnostics.clear();
+        self.conventions.clear();
         // The second run of a function whose un-threaded tree failed its check says so.
         let retried = self.retry_note.is_some();
         self.diagnostics.extend(self.retry_note.take());
@@ -573,7 +591,7 @@ impl Worker {
 
         let component = callees.and_then(|c| c.schedule.component_of(id));
         let t = fd_core::phase!("lift");
-        self.resolver.prepare(&self.graph, id, session.program(), session.abi(), callees);
+        self.resolver.prepare(&self.graph, id, session, callees);
         self.lift_function(session, callees, component);
         if let Some(callees) = callees {
             self.count_exits(session, id, callees, component);
@@ -636,10 +654,15 @@ impl Worker {
         drop(t);
         self.lap(&mut clock, Stage::Data);
         let Some(text_options) = text_options else { return (State::Ok, summary) };
+        self.diagnose_stack_dependent_outputs(session, callees, component);
         // An import thunk is listed, not decompiled: its body is one jump to the import.
         if let Some(import) = session.program().function(id).thunk_import() {
             text::write_thunk(&mut self.text, session, id, import, state, &self.diagnostics);
             return (state, summary);
+        }
+        if state != State::VerifyFailed {
+            let resolver = Resolver::new(session, callees, component, &self.resolver);
+            self.conventions.fill(session, &self.func, &self.facts, &resolver);
         }
 
         // `FrameInfo` holds instruction ids: the function is not compacted from here on (the
@@ -820,6 +843,7 @@ impl Worker {
             drop(t);
             let t = fd_core::phase!("text.interface");
             text::write_interface(&mut self.text, session, &self.func, &self.facts);
+            crate::x87_returns::write(&mut self.text, session, &self.graph);
             text::write_library_prototype(&mut self.text, session, id, &self.facts.summary);
             // The project's report goes here once the text is printed.
             let report_at = self.text.len();
@@ -924,6 +948,39 @@ impl Worker {
         (state, summary)
     }
 
+    fn diagnose_stack_dependent_outputs(
+        &mut self,
+        session: &Session,
+        callees: Option<Callees<'_>>,
+        component: Option<u32>,
+    ) {
+        if self.func.isa().ptr_bits != 32 {
+            return;
+        }
+        let resolver = Resolver::new(session, callees, component, &self.resolver);
+        for call in &self.facts.frame.calls {
+            let va = self.func.inst_va(call.inst);
+            let site = self.func.site(self.func.inst(call.inst).site());
+            let Callee::Summary(summary, _) = resolver.callee(va, site.target, false) else { continue };
+            if summary.stack_dependent_writes == 0 {
+                continue;
+            }
+            let names = summary
+                .stack_dependent_writes(session.abi())
+                .filter(|&reg| site.writes.contains(reg))
+                .map(|reg| self.func.isa().reg_name(reg))
+                .collect::<Vec<_>>();
+            if !names.is_empty() {
+                self.diagnostics.push(Diagnostic::warning(DiagCode::UnprovenStack, Some(va)).with_message(
+                    format!(
+                        "callee-saved outputs ({}) depend on unknown call stack cleanup",
+                        names.join(", ")
+                    ),
+                ));
+            }
+        }
+    }
+
     /// The stack and interface stages (`fd_analysis`), with their checkers in verify mode;
     /// returns the summary to publish (empty when a checker failed) and whether the IR is still
     /// well formed.
@@ -950,8 +1007,7 @@ impl Worker {
         let method_entry = method_at.map(|at| flow_values.remove(at));
         self.flow_method = method_entry.map(|m| m.1);
         let flow_method = self.flow_method;
-        let resolver =
-            Resolver::new(session.program(), session.abi(), &session.imports, callees, component, &buffers);
+        let resolver = Resolver::new(session, callees, component, &buffers);
         let facts = session.analysis_facts();
         let is_check = |va: Va| facts.is_check(va);
         let names = session.names();
@@ -1163,6 +1219,8 @@ impl Worker {
             data,
             uses: &self.data_uses,
             class_types: session.class_types(),
+            conventions: &self.conventions,
+            imports: &session.imports,
         };
         let classes = ClassCtx {
             index: session.class_index(),
@@ -1365,7 +1423,8 @@ impl Worker {
             let mut args = 1u16;
             if let Some(call) = interface.calls.iter().find(|c| c.call == v.call) {
                 if v.class.is_some() && !call.tail {
-                    self.vcall_uses.push((self.func.inst_va(v.call).0, call.result_use));
+                    let [int, vec, _] = call.result_use;
+                    self.vcall_uses.push((self.func.inst_va(v.call).0, [int, vec]));
                 } else if v.class.is_some() {
                     // A jump: what the callee returns is what the function returns.
                     self.vcall_uses.push((self.func.inst_va(v.call).0, [Use::Forwarded; 2]));
@@ -1493,22 +1552,30 @@ impl Worker {
     /// the registers the lifted code may write. `prepare` must have run on `self.resolver`.
     fn lift_function(&mut self, session: &Session, callees: Option<Callees<'_>>, component: Option<u32>) {
         let image = session.image();
+        let pe32 = session.mode() == fd_x86::Mode::Ia32 && image.format() == fd_image::Format::Pe;
         let code = |va: Va, len: usize| match image.bytes_at(va.0, len as u64) {
             Bytes::Mapped(bytes) => Some(bytes),
             _ => None,
         };
-        let resolver = Resolver::new(
-            session.program(),
+        let executable = |va: Va, len: usize| {
+            image.mapping_at(va.0).is_some_and(|m| m.perm.executable() && (len as u64) <= m.end() - va.0)
+        };
+        let resolver = Resolver::new(session, callees, component, &self.resolver);
+        let options = LiftOptions {
+            resolver: Some(&resolver),
+            through_rax: &session.through_rax,
+            pe32_split_frames: pe32.then_some(&executable),
+            ..LiftOptions::default()
+        };
+        self.stats.lift = fd_x86::lift_mode(
+            session.mode(),
+            &self.graph,
+            &code,
             session.abi(),
-            &session.imports,
-            callees,
-            component,
-            &self.resolver,
+            &options,
+            &mut self.func,
+            &mut self.lift,
         );
-        let options =
-            LiftOptions { all_flags: false, resolver: Some(&resolver), through_rax: &session.through_rax };
-        self.stats.lift =
-            fd_x86::lift_with(&self.graph, &code, session.abi(), &options, &mut self.func, &mut self.lift);
         self.written = written_registers(&self.func);
         self.diagnostics.extend(self.lift.diagnostics.iter().cloned());
     }
@@ -1669,7 +1736,7 @@ impl Worker {
     ) -> Result<(), String> {
         self.build_graph(session, id).map_err(|e| format!("discovery produced an invalid graph: {e}"))?;
         // Callees are not processed here: every call keeps the ABI's defaults.
-        self.resolver.prepare(&self.graph, id, session.program(), session.abi(), None);
+        self.resolver.prepare(&self.graph, id, session, None);
         self.lift_function(session, None, None);
         let view = session.view();
         match stage {
@@ -1708,6 +1775,10 @@ struct ImageStrings<'a, 's>(&'a crate::names::Names<'s>);
 impl fd_analysis::interface::Strings for ImageStrings<'_, '_> {
     fn string_at(&self, va: u64) -> Option<&[u8]> {
         self.0.string_literal(Va(va))
+    }
+
+    fn printf_format_at(&self, va: u64) -> Option<&[u8]> {
+        self.0.printf_format_at(va)
     }
 }
 

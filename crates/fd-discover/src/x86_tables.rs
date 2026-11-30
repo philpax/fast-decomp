@@ -1,7 +1,7 @@
-//! Proof of what an x86-64 indirect jump does, from the straight-line chain of blocks that leads
+//! Proof of what an x86 indirect jump does, from the straight-line chain of blocks that leads
 //! to it.
 //!
-//! The chain is replayed forward over a small symbolic domain: 64-bit values built from opaque
+//! The chain is replayed forward over a small symbolic domain: machine-word values built from opaque
 //! symbols, constants, zero/sign extensions, sums, shifts and memory loads. Conditional jumps on
 //! the chain add upper bounds to the value they compared. At the jump the target must have one of
 //! the shapes below; otherwise nothing is claimed.
@@ -13,17 +13,23 @@
 //!
 //! The index (`i`, or `j` for a two-level table) needs an unsigned upper bound: from a compare
 //! and conditional jump on the chain, from a mask, or from a zero extension. The table bytes
-//! must be file-backed and not writable.
+//! must be file-backed and not writable. IA-32 requires a proven dword table with an explicit
+//! scaled index in the dispatch block. Fixed-base PE32 also supports a byte selector table in
+//! that block; signed relative ELF32 tables are accepted only when all targets agree with the
+//! graph's wider address arithmetic.
+
+use std::ops::RangeInclusive;
 
 use fd_core::{EntryEncoding, Va};
-use fd_image::{Abi, Bytes, Image, SectionKind};
+use fd_image::{Abi, Bytes, Format, Image, SectionKind, Table};
 use iced_x86::{
-    ConditionCode, Decoder, DecoderOptions, FlowControl, Instruction, InstructionInfoFactory, Mnemonic,
+    Code, ConditionCode, Decoder, DecoderOptions, FlowControl, Instruction, InstructionInfoFactory, Mnemonic,
     OpAccess, OpKind, Register,
 };
 
+use crate::ctx::constant_pointer32;
 use crate::isa::{ChainBlock, ChainExit, JumpProof, RegFact, TableProof, TargetCheck};
-use crate::x86::{call_preserves, gpr_number, written_fact};
+use crate::x86::{call_preserves, gpr_number, is_call_next32, written_fact};
 
 /// Largest table accepted. Above it the jump stays unresolved.
 const MAX_ENTRIES: u64 = 1 << 16;
@@ -109,6 +115,8 @@ struct Machine<'f> {
     overflow: bool,
     info: InstructionInfoFactory,
     reg_facts: &'f dyn Fn(u8) -> RegFact,
+    bits: u32,
+    pe32: bool,
     win64: bool,
     /// What calls on the chain returned in `rax` (code pointers a switch never jumps through).
     returned: Vec<V>,
@@ -148,11 +156,11 @@ impl Machine<'_> {
     }
 
     fn constant(&mut self, c: u64) -> V {
-        self.intern(Node::Const(c))
+        self.intern(Node::Const(c & mask(self.bits)))
     }
 
     fn zext(&mut self, bits: u32, v: V) -> V {
-        if bits >= 64 {
+        if bits >= self.bits {
             return v;
         }
         match self.node(v) {
@@ -168,7 +176,7 @@ impl Machine<'_> {
     }
 
     fn sext(&mut self, bits: u32, v: V) -> V {
-        if bits >= 64 {
+        if bits >= self.bits {
             return v;
         }
         match self.node(v) {
@@ -184,6 +192,7 @@ impl Machine<'_> {
     }
 
     fn add_const(&mut self, v: V, c: u64) -> V {
+        let c = c & mask(self.bits);
         if c == 0 {
             return v;
         }
@@ -214,7 +223,7 @@ impl Machine<'_> {
         if n == 0 {
             return v;
         }
-        if n >= 64 {
+        if n >= self.bits {
             return self.constant(0);
         }
         match self.node(v) {
@@ -253,6 +262,7 @@ impl Machine<'_> {
         if !walk(self, v, 0, &mut out) {
             return None;
         }
+        out.c &= mask(self.bits);
         let len = usize::from(out.len);
         out.terms[..len].sort_unstable();
         Some(out)
@@ -272,7 +282,9 @@ impl Machine<'_> {
                 // Not negative at `bits` wide: the extension changes nothing.
                 self.bound(x).filter(|&(m, _)| m <= mask(u32::from(bits) - 1))
             }
-            Node::Load { size, .. } if size < 8 => Some((mask(u32::from(size) * 8), false)),
+            Node::Load { size, .. } if u32::from(size) * 8 < self.bits => {
+                Some((mask(u32::from(size) * 8), false))
+            }
             Node::Add(x, c) if c < 1 << 63 => self.bound(x).and_then(|(m, g)| Some((m.checked_add(c)?, g))),
             Node::Shl(x, n) => {
                 self.bound(x).and_then(|(m, g)| Some((m.checked_mul(1u64.checked_shl(u32::from(n))?)?, g)))
@@ -337,6 +349,9 @@ impl Machine<'_> {
             return Some((self.constant(instr.ip_rel_memory_address()), None));
         }
         let (base, index) = (instr.memory_base(), instr.memory_index());
+        if self.bits == 32 && [base, index].iter().any(|&r| r != Register::None && !r.is_gpr32()) {
+            return None; // Address-size override with a 16-bit register is not replayed.
+        }
         let displacement = instr.memory_displacement64();
         let shift = instr.memory_index_scale().trailing_zeros();
         let mut sum = self.constant(displacement);
@@ -349,7 +364,7 @@ impl Machine<'_> {
                 return None;
             }
             let value = self.read(register);
-            values[slot] = Some((value, register.size() == 8));
+            values[slot] = Some((value, register.size() == (self.bits / 8) as usize));
             let scaled = self.shl(value, shift);
             sum = self.add(sum, scaled);
         }
@@ -361,6 +376,21 @@ impl Machine<'_> {
             Node::Const(c) => Some(c),
             _ => None,
         };
+        if self.bits == 32 {
+            if self.pe32 && pe32_byte_selector(instr) {
+                // Scale 1 is encoded using the ModRM base, not a SIB index.
+                let view = values[0].map(|(selector, _)| (displacement, selector, 0));
+                return Some((sum, view));
+            }
+            // The load's actual index operand must give the selector. Do not recover pre-scaled
+            // selectors in a base register, or substitute a different register as the selector.
+            let table = match values[0] {
+                None => Some(displacement),
+                Some((base, _)) => constant(self, base).map(|b| b.wrapping_add(displacement)),
+            };
+            let view = table.zip(values[1]).map(|(table, (index, _))| (table & mask(32), index, shift as u8));
+            return Some((sum, view));
+        }
         // An index in the base register: `[idx*4 + table]` computed beforehand, or a byte table.
         let unscaled = |m: &Self, table: u64, v: V| match m.node(v) {
             Node::Shl(inner, by) => (table, inner, by),
@@ -398,6 +428,11 @@ impl Machine<'_> {
     }
 
     fn store(&mut self, addr: Option<V>, size: usize, value: V) {
+        if self.bits == 32 {
+            // Do not infer non-aliasing across IA-32 stores from relative address expressions.
+            self.slots.clear();
+            return;
+        }
         let Some(affine) = addr.and_then(|a| self.affine(a)) else {
             self.slots.clear();
             return;
@@ -466,7 +501,13 @@ impl Machine<'_> {
         use Mnemonic as M;
         let dest_reg = instr.op0_kind() == OpKind::Register && gpr_number(instr.op0_register()).is_some();
         match instr.mnemonic() {
-            M::Nop | M::Endbr64 | M::Prefetch | M::Prefetchw | M::Prefetcht0 | M::Prefetchnta => {}
+            M::Nop
+            | M::Endbr32
+            | M::Endbr64
+            | M::Prefetch
+            | M::Prefetchw
+            | M::Prefetcht0
+            | M::Prefetchnta => {}
             M::Mov if instr.op_count() == 2 && (dest_reg || instr.op0_kind() == OpKind::Memory) => {
                 let value = self.operand(instr, 1);
                 self.assign(instr, value);
@@ -535,7 +576,7 @@ impl Machine<'_> {
                 self.flags = None;
                 self.write(instr.op0_register(), value);
             }
-            M::Shr if dest_reg && is_immediate(instr.op1_kind()) => {
+            M::Shr if self.bits == 64 && dest_reg && is_immediate(instr.op1_kind()) => {
                 let source = self.read(instr.op0_register());
                 let value = self.fresh();
                 if let Some((max, _)) = self.bound(source) {
@@ -558,7 +599,7 @@ impl Machine<'_> {
                 let value = self.sext(32, low);
                 self.write(Register::RAX, value);
             }
-            M::Push if instr.op_count() == 1 => {
+            M::Push if self.bits == 64 && instr.op_count() == 1 => {
                 let value = self.operand(instr, 0);
                 let sp = self.reg(4);
                 let sp = self.add_const(sp, 8u64.wrapping_neg());
@@ -577,10 +618,16 @@ impl Machine<'_> {
 
     /// Forgets everything the instruction may write.
     fn unmodelled(&mut self, instr: &Instruction) {
-        let near_call = matches!(instr.flow_control(), FlowControl::Call | FlowControl::IndirectCall);
-        if near_call {
+        let call = matches!(instr.flow_control(), FlowControl::Call | FlowControl::IndirectCall);
+        if self.bits == 32 && is_call_next32(instr) {
+            // Only ESP and memory change; the flags and other registers keep their facts.
+            self.kill(4);
+            self.slots.clear();
+            return;
+        }
+        if call {
             for number in 0..16 {
-                if !call_preserves(number, self.win64) {
+                if self.bits == 32 || !call_preserves(number, self.win64) {
                     self.kill(number);
                 }
             }
@@ -613,7 +660,7 @@ impl Machine<'_> {
         for (number, &(_, always)) in written.iter().enumerate().filter(|(_, w)| w.0) {
             // The value is unknown, but what is known about its width survives.
             let fresh = self.fresh();
-            let fact = if always { written_fact(instr, number as u8) } else { RegFact::Unknown };
+            let fact = if always { written_fact(instr, number as u8, self.bits) } else { RegFact::Unknown };
             self.regs[number] = match fact {
                 RegFact::Const(c) => self.constant(c),
                 RegFact::Zext(bits) => self.zext(u32::from(bits), fresh),
@@ -766,6 +813,15 @@ impl Machine<'_> {
     }
 }
 
+fn pe32_byte_selector(instr: &Instruction) -> bool {
+    instr.code() == Code::Movzx_r32_rm8
+        && instr.op1_kind() == OpKind::Memory
+        && instr.segment_prefix() == Register::None
+        && instr.memory_base().is_gpr32()
+        && instr.memory_index() == Register::None
+        && instr.memory_displ_size() == 4
+}
+
 fn is_immediate(kind: OpKind) -> bool {
     matches!(
         kind,
@@ -860,6 +916,7 @@ pub(crate) fn resolve<'a>(
     check: &mut dyn TargetCheck,
 ) -> JumpProof {
     let unresolved = JumpProof::Unresolved { table_like: false, needs: 0, settled: false, pointer: false };
+    let Some(bits) = image.arch().x86_bitness() else { return unresolved };
     let mut m = Machine {
         nodes: vec![Node::Sym(0)],
         regs: [NO_VALUE; 16],
@@ -871,14 +928,18 @@ pub(crate) fn resolve<'a>(
         overflow: false,
         info: InstructionInfoFactory::new(),
         reg_facts: facts,
+        bits,
+        pe32: image.abi() == Abi::Win32,
         win64: image.abi() == Abi::Win64,
         returned: Vec::new(),
     };
     let mut instr = Instruction::default();
     let mut target = None;
+    let mut dispatch = 0..=0;
     for (i, block) in chain.iter().enumerate() {
         let Some((bytes, va)) = code(block.start, block.end) else { return unresolved };
-        let mut decoder = Decoder::with_ip(64, bytes, va, DecoderOptions::NONE);
+        let mut decoder = Decoder::with_ip(bits, bytes, va, DecoderOptions::NONE);
+        let mut pushed_pc = None;
         while decoder.can_decode() {
             decoder.decode_out(&mut instr);
             if instr.is_invalid() {
@@ -889,24 +950,272 @@ pub(crate) fn resolve<'a>(
                 if !instr.is_jmp_near_indirect() {
                     return unresolved;
                 }
+                if bits == 32 && m.width(&instr) != 32 {
+                    return unresolved;
+                }
                 target = Some(m.operand(&instr, 0));
+                dispatch = va..=instr.ip();
             } else if last && instr.flow_control() == FlowControl::ConditionalBranch {
-                match block.exit {
-                    ChainExit::Taken => m.guard(&instr, true),
-                    ChainExit::NotTaken => m.guard(&instr, false),
-                    ChainExit::Plain => {}
+                if bits == 32 && !instr.is_jcc_short_or_near() {
+                    // LOOP changes the count register regardless of which edge is taken.
+                    m.unmodelled(&instr);
+                } else {
+                    match block.exit {
+                        ChainExit::Taken => m.guard(&instr, true),
+                        ChainExit::NotTaken => m.guard(&instr, false),
+                        ChainExit::Plain => {}
+                    }
                 }
             } else if last && instr.flow_control() == FlowControl::UnconditionalBranch {
                 // A direct jump to the next block of the chain changes no value.
             } else {
+                if bits == 32
+                    && !matches!(
+                        instr.flow_control(),
+                        FlowControl::Next | FlowControl::Call | FlowControl::IndirectCall
+                    )
+                {
+                    return unresolved;
+                }
+                if bits == 32 {
+                    // Only the adjacent pop in this block may use the return address. No other
+                    // edge may enter the pair between the push and its read.
+                    let pc = pushed_pc.take();
+                    if is_call_next32(&instr) {
+                        pushed_pc = Some(instr.next_ip32());
+                    } else if let Some(pc) = pc
+                        && instr.mnemonic() == Mnemonic::Pop
+                        && instr.op0_register().is_gpr32()
+                        && instr.op0_register() != Register::ESP
+                    {
+                        let value = m.constant(u64::from(pc));
+                        m.write(instr.op0_register(), value);
+                        continue;
+                    }
+                }
                 m.step(&instr);
             }
         }
     }
     match target {
+        Some(target) if !m.overflow && bits == 32 => classify32(&m, image, target, dispatch, &instr, check),
         Some(target) if !m.overflow => classify(&m, image, target, check),
         _ => unresolved,
     }
+}
+
+/// Recover only exact, fully bounded tables in IA-32. A relative dword is added at word width,
+/// but `EntryEncoding` adds at 64 bits. Check for agreement before publishing targets.
+fn classify32(
+    m: &Machine<'_>,
+    image: &Image,
+    target: V,
+    dispatch: RangeInclusive<u64>,
+    jump: &Instruction,
+    check: &mut dyn TargetCheck,
+) -> JumpProof {
+    let mut needs = 0;
+    m.needs(target, &mut needs, 0);
+    let unresolved = JumpProof::Unresolved {
+        table_like: m.table_like(image, target, 0),
+        needs,
+        settled: false,
+        pointer: false,
+    };
+    let (entry, encoding) = match m.node(target) {
+        Node::Const(c) => return JumpProof::Constant(c),
+        Node::Load { addr, size: 4, .. } => {
+            if let Some(affine) = m.affine(addr).filter(|a| a.len == 0) {
+                return constant_pointer32(image, affine.c).map_or(unresolved, JumpProof::Constant);
+            }
+            (target, EntryEncoding::absolute(4))
+        }
+        Node::Add(entry, base) => (entry, EntryEncoding::relative(4, Va(base & mask(32)))),
+        _ => return unresolved,
+    };
+    let Some(load) = m.table_load(entry).filter(|load| load.size == 4 && dispatch.contains(&load.va)) else {
+        return unresolved;
+    };
+    // A guard on the class (the byte read by the first load) is a one-level dispatch whose
+    // selector happens to come from an array. Without that guard, prove the selector table
+    // before reading any dwords; the width of the class alone would overread the target table.
+    if image.format() == Format::Pe
+        && !encoding.signed
+        && load.va == jump.ip()
+        && jump.op0_kind() == OpKind::Memory
+        && jump.segment_prefix() == Register::None
+        && jump.memory_base() == Register::None
+        && jump.memory_displ_size() == 4
+        && !m.bound(load.index).is_some_and(|(_, guarded)| guarded)
+        && let Some(first) = m.table_load(load.index).filter(|first| first.size == 1)
+        && image.bytes_from(first.va).is_some_and(|bytes| {
+            pe32_byte_selector(&Decoder::with_ip(32, bytes, first.va, DecoderOptions::NONE).decode())
+        })
+    {
+        return prove_pe32_two_level(m, image, first, load, &dispatch, check).unwrap_or(unresolved);
+    }
+    let Some((max, _)) = m.bound(load.index).filter(|&(max, _)| max < MAX_ENTRIES) else { return unresolved };
+    let len = (max + 1) * 4;
+    if load.table + len > 1 << 32 {
+        return unresolved;
+    }
+    let relative_bytes = if encoding.signed {
+        let Some(bytes) = elf32_immutable_bytes(image, load.table, len) else { return unresolved };
+        Some(bytes)
+    } else {
+        None
+    };
+    let mut targets = Vec::with_capacity(max as usize + 1);
+    for i in 0..=max {
+        let va = if let Some(bytes) = relative_bytes {
+            let start = i as usize * 4;
+            let raw = u32::from_le_bytes(bytes[start..start + 4].try_into().unwrap());
+            let va = encoding.decode(u64::from(raw)).0;
+            (va <= mask(32)).then_some(va)
+        } else {
+            constant_pointer32(image, load.table + i * 4)
+        };
+        let Some(va) = va.filter(|&va| check.plausible_target(va, false)) else { return unresolved };
+        targets.push(va);
+    }
+    JumpProof::Table(TableProof {
+        table_va: load.table,
+        entry: encoding,
+        load_va: load.va,
+        targets,
+        truncated: false,
+        extent: [(load.table, len), (0, 0)],
+        needs: 0,
+    })
+}
+
+/// Proves `jmp dword [movzx(byte [selector + T1])*4 + T2]` at the preferred PE32 base.
+fn prove_pe32_two_level(
+    m: &Machine<'_>,
+    image: &Image,
+    first: TableLoad,
+    load: TableLoad,
+    dispatch: &RangeInclusive<u64>,
+    check: &mut dyn TargetCheck,
+) -> Option<JumpProof> {
+    if !dispatch.contains(&first.va) || !fixed_base_pe32(image) {
+        return None;
+    }
+    let (max, _) = m.bound(first.index).filter(|&(max, _)| max < MAX_ENTRIES)?;
+    let indices = pe32_immutable_bytes(image, first.table, max + 1)?;
+    let mut used = [false; 256];
+    for &class in indices {
+        used[usize::from(class)] = true;
+    }
+    let count = used.iter().rposition(|&used| used)? + 1;
+    // Discovery marks the entire extent as data. Do not claim or read unreferenced dwords.
+    if used[..count].contains(&false) {
+        return None;
+    }
+    let len = (count * 4) as u64;
+    let entries = pe32_immutable_bytes(image, load.table, len)?;
+    let mut classes = Vec::with_capacity(count);
+    for &entry in entries.as_chunks::<4>().0 {
+        let va = u64::from(u32::from_le_bytes(entry));
+        if !check.plausible_target(va, false) {
+            return None;
+        }
+        classes.push(va);
+    }
+    let targets = indices.iter().map(|&class| classes[usize::from(class)]).collect();
+    Some(JumpProof::Table(TableProof {
+        table_va: load.table,
+        entry: EntryEncoding::absolute(4),
+        load_va: first.va,
+        targets,
+        truncated: false,
+        extent: [(load.table, len), (first.table, max + 1)],
+        needs: 0,
+    }))
+}
+
+/// The PE loader's pointer records don't cover all base relocation kinds. Require both the
+/// COFF RELOCS_STRIPPED bit and an absent base relocation directory for raw absolute dwords.
+fn fixed_base_pe32(image: &Image) -> bool {
+    let data = image.data();
+    let Some(pe) = data.get(0x3c..0x40) else { return false };
+    let pe = u32::from_le_bytes(pe.try_into().unwrap()) as usize;
+    // The PE header was already validated by Image. Offsets below start at its signature.
+    let Some(header) = data.get(pe..) else { return false };
+    const OPTIONAL: usize = 24;
+    const DIR_COUNT: usize = OPTIONAL + 92;
+    const BASE_RELOC_DIR: usize = 5;
+    const BASE_RELOC: usize = OPTIONAL + 96 + BASE_RELOC_DIR * 8;
+    let stripped = header.get(22).is_some_and(|flags| flags & 1 != 0);
+    let Some(dir_count) = header.get(DIR_COUNT..DIR_COUNT + 4) else { return false };
+    let dir_count = u32::from_le_bytes(dir_count.try_into().unwrap()) as usize;
+    let no_reloc_dir = dir_count <= BASE_RELOC_DIR || header.get(BASE_RELOC..BASE_RELOC + 8) == Some(&[0; 8]);
+    stripped
+        && no_reloc_dir
+        && !image.warnings().iter().any(|w| {
+            matches!(
+                w.table,
+                Table::Headers
+                    | Table::Mappings
+                    | Table::Sections
+                    | Table::Relocations
+                    | Table::Imports
+                    | Table::Tls
+            )
+        })
+}
+
+fn pe32_immutable_bytes(image: &Image, start: u64, len: u64) -> Option<&[u8]> {
+    let end = start.checked_add(len)?;
+    let mapping = image.mapping_at(start)?;
+    // bytes_at can join adjacent mappings that have different permissions.
+    if end > 1 << 32 || end > mapping.end() || !mapping.perm.readable() || mapping.perm.writable() {
+        return None;
+    }
+    let Bytes::Mapped(bytes) = image.bytes_at(start, len) else { return None };
+    // The PE loader may write IAT slots or the TLS index even in a fixed-base image.
+    let overlaps = |slot| (start.saturating_sub(3)..end).contains(&slot);
+    if image.imports().any(|import| overlaps(import.slot))
+        || image.tls().and_then(|tls| tls.index_va).is_some_and(overlaps)
+    {
+        return None;
+    }
+    Some(bytes)
+}
+
+/// The image's pointer records don't include all relocation kinds. For ELF32 offsets, use
+/// only file-backed read-only segments that the dynamic loader isn't allowed to patch.
+fn elf32_immutable_bytes(image: &Image, start: u64, len: u64) -> Option<&[u8]> {
+    if image.format() != Format::Elf
+        || image.warnings().iter().any(|w| {
+            matches!(w.table, Table::Headers | Table::Mappings | Table::Dynamic | Table::Relocations)
+        })
+    {
+        return None;
+    }
+    // The replay and its incoming register facts come from file bytes too. If code could
+    // have been relocated without DT_TEXTREL, these facts need not hold after loading.
+    let can_patch = |p: fd_image::Perm| p.writable() || p.relro();
+    let perm = image.mapping_at(start)?.perm;
+    if !perm.readable()
+        || can_patch(perm)
+        || image.mappings().iter().any(|m| m.perm.executable() && can_patch(m.perm))
+    {
+        return None;
+    }
+    let Bytes::Mapped(bytes) = image.bytes_at(start, len) else { return None };
+    // Include a patch starting just before the table if any of its four bytes overlap it.
+    let slots = start.saturating_sub(3)..start + len;
+    let ifuncs = image.ifunc_slots();
+    let first = ifuncs.partition_point(|ptr| ptr.slot < slots.start);
+    if !image.pointer_slots_in(slots.clone()).is_empty()
+        || ifuncs.get(first).is_some_and(|ptr| slots.contains(&ptr.slot))
+        || image.imports().any(|import| slots.contains(&import.slot))
+        || image.elf32_textrel() != Some(false)
+    {
+        return None;
+    }
+    Some(bytes)
 }
 
 fn classify(m: &Machine<'_>, image: &Image, target: V, check: &mut dyn TargetCheck) -> JumpProof {

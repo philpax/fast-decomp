@@ -117,7 +117,14 @@ pub fn analyze_stack_stage(
     stats.dead_removed = dead::remove_dead_values(func, &scratch.stack.cfg, &mut scratch.dead);
     drop(t);
     let t = fd_core::phase!("analyze.stack");
-    stats.stack = stack::analyze_stack_with_cfg(func, abi, &ctx.stack, &mut out.frame, &mut scratch.stack);
+    stats.stack = stack::analyze_stack_with_cfg(
+        func,
+        abi,
+        &ctx.stack,
+        ctx.interface.callees,
+        &mut out.frame,
+        &mut scratch.stack,
+    );
     drop(t);
     if stats.stack.changed {
         let only_exits = stats.dead_removed == 0
@@ -184,4 +191,35 @@ pub fn analyze_types_stage(
         &mut out.types,
         &mut scratch.types,
     );
+    if abi.stack_slot_bytes < 8 && ctx.interface.own.is_none() {
+        // Only promoted entry loads denote a parameter value, not a reload of a slot
+        // overwritten later. A multi-word input is not the value of any one inferred slot.
+        for (i, param) in out.interface.params.iter_mut().enumerate() {
+            let interface::Loc::Stack(offset) = param.loc else { continue };
+            let Some(load) =
+                out.frame.inputs.binary_search_by_key(&offset, |input| input.offset).ok().and_then(|i| {
+                    let input = &out.frame.inputs[i];
+                    (input.size * 8 == u32::from(param.bits)).then_some(input.load).flatten()
+                })
+            else {
+                continue;
+            };
+            let Some(ty) = out.types.value(load) else { continue };
+            if ty.kind == types::Kind::Ptr {
+                param.class = interface::ValueClass::Pointer;
+                if ty.evidence == interface::Evidence::Likely {
+                    param.evidence = ty.evidence;
+                }
+            }
+            out.types.params[i] = ty;
+        }
+    }
+}
+
+/// An integer displacement in the signed representation of its IR width.
+pub(crate) fn signed_const(func: &Function, inst: fd_ir::Inst) -> Option<i64> {
+    let bits = func.ty(inst).bits();
+    let value = func.const_u64(inst)?;
+    let shift = 64 - bits.min(64);
+    Some(((value << shift) as i64) >> shift)
 }

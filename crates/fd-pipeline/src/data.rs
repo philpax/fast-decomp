@@ -15,7 +15,7 @@ use fd_data::vtables::{ClassName, class_name};
 use fd_data::{DataIndex, Encoding, RefKinds, Use, View, Vtable, Word};
 use fd_discover::FuncId;
 use fd_image::SectionKind;
-use iced_x86::{Decoder, DecoderOptions, OpKind};
+use iced_x86::{Decoder, DecoderOptions, OpKind, Register};
 
 use crate::cnames::Classes;
 use crate::names::Names;
@@ -77,11 +77,12 @@ pub(crate) fn in_image(view: &View<'_>, value: u64) -> bool {
 /// an immediate or displacement equal to `value` where absolute addresses are addresses (an
 /// image without relocations, or a relocation inside the instruction).
 pub(crate) fn is_address(view: &View<'_>, at: Va, value: u64) -> bool {
+    let Some(bitness) = view.arch().x86_bitness() else { return false };
     let bytes = view.bytes_from(at.0);
     if bytes.is_empty() {
         return false;
     }
-    let mut decoder = Decoder::with_ip(64, &bytes[..bytes.len().min(15)], at.0, DecoderOptions::NONE);
+    let mut decoder = Decoder::with_ip(bitness, &bytes[..bytes.len().min(15)], at.0, DecoderOptions::NONE);
     let ins = decoder.decode();
     if ins.is_invalid() {
         return false;
@@ -89,6 +90,15 @@ pub(crate) fn is_address(view: &View<'_>, at: Va, value: u64) -> bool {
     if ins.is_ip_rel_memory_operand() {
         let operand = ins.ip_rel_memory_address();
         return operand == value || view.word(operand) == Some(Word::Slot(value));
+    }
+    if bitness == 32
+        && ins.memory_base() == Register::None
+        && ins.memory_index() == Register::None
+        && !matches!(ins.memory_segment(), Register::FS | Register::GS)
+        && (0..ins.op_count()).any(|i| ins.op_kind(i) == OpKind::Memory)
+        && view.word(ins.memory_displacement64()) == Some(Word::Slot(value))
+    {
+        return true;
     }
     let absolute = !view.relocatable() || !view.slots_in(at.0, at.0 + ins.len() as u64).is_empty();
     if !absolute {
@@ -106,11 +116,12 @@ pub(crate) fn is_address(view: &View<'_>, at: Va, value: u64) -> bool {
 /// simplifier folded from a register holding an address and the displacement of the access
 /// (`[r13 + rax*8 + 8]` after `lea r13, [table]`) is `table + 8`.
 pub(crate) fn derived_bases(view: &View<'_>, at: Va, value: u64) -> [u64; 2] {
+    let Some(bitness) = view.arch().x86_bitness() else { return [0; 2] };
     let bytes = view.bytes_from(at.0);
     if bytes.is_empty() {
         return [0; 2];
     }
-    let mut decoder = Decoder::with_ip(64, &bytes[..bytes.len().min(15)], at.0, DecoderOptions::NONE);
+    let mut decoder = Decoder::with_ip(bitness, &bytes[..bytes.len().min(15)], at.0, DecoderOptions::NONE);
     let ins = decoder.decode();
     if ins.is_invalid() {
         return [0; 2];
@@ -131,6 +142,9 @@ pub(crate) fn derived_bases(view: &View<'_>, at: Va, value: u64) -> [u64; 2] {
             }
             _ => {}
         }
+    }
+    if bitness == 32 {
+        bases = bases.map(|base| u64::from(base as u32));
     }
     bases
 }
@@ -798,6 +812,83 @@ pub fn write_vtables(
             row.push('\n');
             out.write_all(row.as_bytes())?;
         }
+    }
+    Ok(())
+}
+
+/// PE32 `vtables` query: one row per validated RTTI address point, without the 64-bit class
+/// model or data index. The prefix contains code pointers, not necessarily function entries.
+pub fn write_pe32_vtables(out: &mut dyn Write, session: &Session) -> io::Result<()> {
+    use fd_classes::rtti::pe32::Vftable;
+
+    writeln!(
+        out,
+        "table\tclass\tevidence\tclass_raw\tlocator\ttype_descriptor\tsubobject_offset\tcd_offset\t\
+         hierarchy\thierarchy_attributes\tslot_prefix\tbases"
+    )?;
+    if session.options().no_class_metadata {
+        return Ok(());
+    }
+    let mut demangler = fd_names::Demangler::new();
+    let mut row = String::new();
+    for table in Vftable::find(session.image()) {
+        let col = table.locator;
+        let class = demangler.rtti_class(col.ty.name.as_bytes()).map_or(col.ty.name, |name| name.full);
+        row.clear();
+        let _ = write!(row, "{}\t", Va(table.va));
+        let start = row.len();
+        row.push_str(class);
+        tsv_clean(&mut row, start);
+        let _ = write!(
+            row,
+            "\tmsvc-pe32\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t",
+            col.ty.name,
+            Va(col.va),
+            Va(col.ty.va),
+            col.offset,
+            col.cd_offset,
+            Va(col.hierarchy),
+            col.attributes,
+        );
+        let mut prefix = crate::JsonWriter::compact();
+        prefix.begin_array();
+        for target in table.prefix.into_iter().map(Va) {
+            let address = target.to_string();
+            prefix.begin_object();
+            prefix.str_field("target", &address);
+            if session.program().function_at(target).is_some() {
+                prefix.str_field("function", &address);
+            } else {
+                prefix.null_field("function");
+            }
+            prefix.end_object();
+        }
+        prefix.end_array();
+        let mut bases = crate::JsonWriter::compact();
+        bases.begin_array();
+        for base in col.bases {
+            bases.begin_object();
+            bases.str_field("type_descriptor", &Va(base.ty.va).to_string());
+            bases.str_field("class_raw", base.ty.name);
+            bases.u64_field("contained", u64::from(base.contained));
+            bases.u64_field("attributes", u64::from(base.attributes));
+            bases.i64_field("mdisp", i64::from(base.pmd.mdisp));
+            bases.i64_field("pdisp", i64::from(base.pmd.pdisp));
+            bases.i64_field("vdisp", i64::from(base.pmd.vdisp));
+            if let Some(offset) = base.pmd.static_offset() {
+                bases.i64_field("static_offset", offset);
+            } else {
+                bases.null_field("static_offset");
+            }
+            if let Some(chd) = base.hierarchy {
+                bases.str_field("hierarchy", &Va(chd).to_string());
+            } else {
+                bases.null_field("hierarchy");
+            }
+            bases.end_object();
+        }
+        bases.end_array();
+        writeln!(out, "{row}{}\t{}", prefix.into_line(), bases.into_line())?;
     }
     Ok(())
 }

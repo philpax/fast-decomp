@@ -2,7 +2,7 @@
 //! forms, switch cases, the transfer of every edge and its parallel copy.
 
 use fd_core::{ListRef, Va};
-use fd_ir::{Block, Edge, Inst, IntCC, Op, SYNTHETIC, Sub, Ty, UndefReason};
+use fd_ir::{Block, Edge, Inst, IntCC, Op, RegSet, SYNTHETIC, Sub, Ty, UndefReason};
 use fd_structure::{Cond, CondExit, CondId, LoopForm, LoopInfo, Node, NodeId, Transfer};
 
 use super::{CALL, Class, FrameUse, LowArg, Lower, Move, ONCE};
@@ -379,35 +379,42 @@ impl Lower<'_, '_> {
 
     // ---- effects ----
 
-    /// An argument the analysis did not find: some value, printed as `__unset(loc)`. It is no
-    /// snapshot entry, so the trace does not see it.
-    fn unset_arg(&mut self, missing: crate::UnsetArg, va: Va, arg_base: usize) {
+    /// An argument without an SSA value: a load at the call or an unset value. It is not a
+    /// register snapshot entry.
+    fn unset_arg(&mut self, missing: crate::UnsetArg, call_sp: Option<Inst>, va: Va, arg_base: usize) {
         let ty = self.func.isa().ptr_ty();
-        // (A stack parameter declared narrower than the slot the callee reads: its variable is
-        // not the whole argument, which stays unknown.)
-        let whole = |offset: i64, size: u32| {
-            self.param_slot_at(offset).is_none_or(|p| p.offset == offset && p.size >= size)
-        };
-        let value =
-            match missing.slot.filter(|&(offset, size)| !missing.noarg && whole(offset, size.clamp(1, 8))) {
-                // The content of a frame slot at the call: its variable.
-                Some((offset, size)) => {
-                    let ty = Ty::bits_of(size.clamp(1, 8) * 8);
-                    match self.param_load(offset, ty) {
-                        Some(load) => load,
-                        None => {
-                            let addr = self.frame_addr(offset);
-                            self.note_frame_access(addr, ty);
-                            self.ast.push_expr(ty, Expr::Load(addr))
-                        }
+        let value = match missing.stack_load.filter(|_| !missing.noarg) {
+            // A declared stack parameter narrower than the slot is not the whole argument.
+            Some(crate::StackArgLoad::Frame { offset, size })
+                if self
+                    .param_slot_at(offset)
+                    .is_none_or(|p| p.offset == offset && p.size >= size.clamp(1, 8)) =>
+            {
+                let ty = Ty::bits_of(size.clamp(1, 8) * 8);
+                match self.param_load(offset, ty) {
+                    Some(load) => load,
+                    None => {
+                        let addr = self.frame_addr(offset);
+                        self.note_frame_access(addr, ty);
+                        self.ast.push_expr(ty, Expr::Load(addr))
                     }
                 }
-                None => {
-                    let unset = Some((missing.loc, missing.noarg));
-                    self.undef_site(ty, UndefSite { va, reason: UndefReason::Other, reg: NO_REG, unset })
+            }
+            Some(crate::StackArgLoad::CallSpWord { offset }) if let Some(sp) = call_sp => {
+                let mut addr = self.use_expr(sp);
+                if offset != 0 {
+                    let disp = self.ast.push_expr(ty, Expr::Const(u64::from(offset as u32)));
+                    let args = [addr, disp, ExprId::NONE];
+                    addr = self.ast.push_expr(ty, Expr::Op { op: Op::Add, sub: Sub::NONE, aux: 0, args });
                 }
-            };
-        self.t.arg_stack.push(Arg { reg: NO_REG, value });
+                self.ast.push_expr(Ty::I32, Expr::Load(addr))
+            }
+            _ => {
+                let unset = Some((missing.loc, missing.noarg));
+                self.undef_site(ty, UndefSite { va, reason: UndefReason::Other, reg: NO_REG, unset })
+            }
+        };
+        self.t.arg_stack.push(Arg { reg: NO_REG, register_input: false, value });
         self.t.shown_stack.push((self.t.arg_stack.len() - arg_base - 1) as u32);
     }
 
@@ -467,6 +474,8 @@ impl Lower<'_, '_> {
             _ => None,
         };
 
+        let custom = if fact.is_some() { self.facts.custom_gprs(inst) } else { RegSet::EMPTY };
+        let register_inputs = if fact.is_some() { self.facts.register_inputs(inst) } else { RegSet::EMPTY };
         let (arg_base, shown_base) = (self.t.arg_stack.len(), self.t.shown_stack.len());
         let count = func.args(inst).len().saturating_sub(fixed).min(reads_len);
         // Only the printed entries: a hidden one is no use of its value (its instructions may
@@ -484,35 +493,62 @@ impl Lower<'_, '_> {
                 }
                 None => self.use_expr(value),
             };
-            self.t.arg_stack.push(Arg { reg, value: expr });
+            self.t.arg_stack.push(Arg {
+                reg,
+                register_input: register_inputs.contains(reg) || custom.contains(reg),
+                value: expr,
+            });
             if fact.is_none() {
                 self.t.shown_stack.push((self.t.arg_stack.len() - arg_base - 1) as u32);
             }
         }
         if let Some(fact) = fact {
+            let call_sp = self.call_sp_operand(inst).map(|pos| func.args(inst)[pos]);
             let mut unset = fact.unset.iter().peekable();
             for (position, &arg) in fact.args.iter().enumerate() {
                 while let Some(missing) = unset.next_if(|missing| missing.position as usize <= position) {
-                    self.unset_arg(*missing, func.inst_va(inst), arg_base);
+                    self.unset_arg(*missing, call_sp, func.inst_va(inst), arg_base);
                 }
                 let kept = &self.t.arg_stack[arg_base..];
                 let position =
                     (0..count).filter(|&index| func.args(inst)[fixed + index] == arg).find_map(|index| {
                         let reg = func.site_reads(data.site())[index];
-                        kept.iter().position(|kept| kept.reg == reg)
+                        kept.iter().position(|kept| kept.reg == reg && !kept.register_input)
                     });
                 let index = match position {
                     Some(index) => index,
                     None => {
                         let expr = self.use_expr(arg);
-                        self.t.arg_stack.push(Arg { reg: NO_REG, value: expr });
+                        self.t.arg_stack.push(Arg { reg: NO_REG, register_input: false, value: expr });
                         self.t.arg_stack.len() - arg_base - 1
                     }
                 };
                 self.t.shown_stack.push(index as u32);
             }
             for missing in unset {
-                self.unset_arg(*missing, func.inst_va(inst), arg_base);
+                self.unset_arg(*missing, call_sp, func.inst_va(inst), arg_base);
+            }
+            for reg in custom.iter() {
+                if let Some(index) = self.t.arg_stack[arg_base..].iter().position(|arg| arg.reg == reg) {
+                    self.t.shown_stack.push(index as u32);
+                } else {
+                    self.unset_arg(
+                        crate::UnsetArg {
+                            position: 0,
+                            loc: crate::ParamLoc::Reg(reg),
+                            noarg: false,
+                            stack_load: None,
+                        },
+                        None,
+                        func.inst_va(inst),
+                        arg_base,
+                    );
+                }
+            }
+            for (index, arg) in self.t.arg_stack[arg_base..].iter().enumerate() {
+                if register_inputs.contains(arg.reg) && !custom.contains(arg.reg) {
+                    self.t.shown_stack.push(index as u32);
+                }
             }
         }
         let args =
@@ -562,6 +598,7 @@ impl Lower<'_, '_> {
             mem: site.mem,
             reason: site.reason,
             noreturn: site.noreturn,
+            return_pop: site.return_pop,
             writes: site.writes,
             args,
             shown,
@@ -572,6 +609,7 @@ impl Lower<'_, '_> {
             // A tail call has no `calldef` for its caller to use: its callee's result is the
             // function's own, whatever the facts list as used results.
             void_result: kind != EffectKind::TailCall && fact.is_some_and(|fact| fact.results.is_empty()),
+            result_pair: fact.and_then(|fact| super::ia32_pair(self.abi, fact.results)),
             va: func.inst_va(inst),
             vcall: fact.and_then(|fact| fact.vcall),
             this_cast: fact.and_then(|fact| fact.this_cast),
@@ -612,6 +650,14 @@ impl Lower<'_, '_> {
                 self.note_frame_access(addr, func.ty(func.args(inst)[1]));
                 let value = self.use_expr(func.args(inst)[1]);
                 Stmt::Store { addr, value }
+            }
+            Op::StoreCheckedIf => {
+                let args = func.args(inst);
+                let addr = self.use_expr(args[0]);
+                self.note_frame_access(addr, Ty::I32);
+                let value = self.use_expr(args[1]);
+                let commit = self.use_expr(args[2]);
+                Stmt::StoreCheckedIf { addr, value, commit }
             }
             Op::Call | Op::Unknown => Stmt::Effect(self.gen_effect(inst)),
             Op::Intrinsic => {

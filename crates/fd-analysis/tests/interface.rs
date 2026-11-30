@@ -8,8 +8,8 @@ mod support;
 use fd_analysis::check::{FrameCheckOptions, FrameChecker};
 use fd_analysis::interface::{
     Callee, CalleeFacts, CalleeKind, Evidence, InterfaceContext, Loc, ParamShape, Proto, ProtoParam,
-    ResultDemand, ResultDemands, ResultKind, ResultShape, ResultUse, Strings, Summary, ValueClass, VarRule,
-    bottom_summary, check_summary, opaque_summary,
+    ResultDemand, ResultDemands, ResultKind, ResultShape, ResultUse, StackArgLoad, Strings, Summary,
+    ValueClass, VarRule, bottom_summary, check_summary, opaque_summary,
 };
 use fd_analysis::stack::StackContext;
 use fd_analysis::{AnalysisScratch, Context, Facts, analyze};
@@ -1028,7 +1028,7 @@ fn win64_unread_stack_slot_and_one_beyond_the_list() {
 }
 
 /// Different stores on the two paths into a call (`f(.., c ? 5 : 6)`): no store reaches it on
-/// every path; the argument is the slot's content at the call (`Arg::slot`), which the text
+/// every path; the argument is the slot's content at the call (`StackArgLoad::Frame`), which the text
 /// prints as the slot's variable.
 #[test]
 fn win64_stack_argument_stored_on_two_paths() {
@@ -1068,12 +1068,15 @@ fn win64_stack_argument_stored_on_two_paths() {
     );
     let args = run.facts.interface.call_args(run.call(0));
     assert_eq!(args.len(), 5, "{args:?}");
-    assert_eq!((args[4].value, args[4].slot), (None, Some((-0x18, 8))));
+    assert_eq!(
+        (args[4].value, args[4].stack_load),
+        (None, Some(StackArgLoad::Frame { offset: -0x18, size: 8 }))
+    );
 }
 
 /// A jump at the entry stack pointer to a callee that reads its fifth argument hands on the
 /// function's own incoming argument, which the function neither writes nor reads: the jump
-/// passes that slot (`Arg::slot`), and the function takes it as a parameter (with the four
+/// passes that slot (`StackArgLoad::Frame`), and the function takes it as a parameter (with the four
 /// register positions before it), so that its callers pass it. Until this rule the jump printed
 /// `__unset(stack_28)` and the function's list had no fifth parameter.
 #[test]
@@ -1097,7 +1100,10 @@ fn win64_tail_call_hands_on_a_stack_argument() {
     );
     let args = run.facts.interface.call_args(run.call(0));
     assert_eq!(args.len(), 5, "{args:?}");
-    assert_eq!((args[4].value, args[4].slot), (None, Some((0x28, 8))));
+    assert_eq!(
+        (args[4].value, args[4].stack_load),
+        (None, Some(StackArgLoad::Frame { offset: 0x28, size: 8 }))
+    );
     let params = &run.facts.interface.params;
     assert_eq!(params.len(), 5, "{params:?}");
     assert_eq!((params[4].loc, params[4].used), (Loc::Stack(0x28), false));
@@ -1949,7 +1955,7 @@ fn result_use_per_register() {
         &callees,
         None,
     );
-    assert_eq!(run.call(0).result_use, [ResultUse::None, ResultUse::Semantic]);
+    assert_eq!(run.call(0).result_use, [ResultUse::None, ResultUse::Semantic, ResultUse::None]);
 }
 
 /// `clamp_sum<double>`: `rax` and `xmm0` are both written at every exit; `xmm0` holds the
@@ -1973,11 +1979,16 @@ fn demand_of_the_other_result_register() {
         ";
     // Without demand the tie already takes `xmm0`: it holds a computation, `rax` a load.
     assert_eq!(result_with_demand(body, ResultDemands::default()).reg, Some(XMM0));
-    let demand = ResultDemands { int: ResultDemand::Unused, vec: ResultDemand::UsedProven };
+    let demand = ResultDemands {
+        int: ResultDemand::Unused,
+        vec: ResultDemand::UsedProven,
+        ..ResultDemands::default()
+    };
     let shape = result_with_demand(body, demand);
     assert_eq!((shape.kind, shape.reg, shape.bits), (ResultKind::Value, Some(XMM0), 64));
     // No caller reads either: a void would hide the computation in `xmm0`, the value stays.
-    let demand = ResultDemands { int: ResultDemand::Unused, vec: ResultDemand::Unused };
+    let demand =
+        ResultDemands { int: ResultDemand::Unused, vec: ResultDemand::Unused, ..ResultDemands::default() };
     assert_eq!(result_with_demand(body, demand).kind, ResultKind::Value);
 }
 
@@ -1986,7 +1997,8 @@ fn demand_of_the_other_result_register() {
 /// beside a remainder the function stores) do not.
 #[test]
 fn demand_never_deletes_computation() {
-    let unused = ResultDemands { int: ResultDemand::Unused, vec: ResultDemand::Unused };
+    let unused =
+        ResultDemands { int: ResultDemand::Unused, vec: ResultDemand::Unused, ..ResultDemands::default() };
     // A sum in a loop, returned.
     let sum = "
         b0:
@@ -2187,7 +2199,7 @@ fn a_weak_candidate_follows_the_compilers_rule_for_unread_results() {
     let decide = |keeps: bool, int: ResultDemand| {
         let run = win64_with(body, &callees, |ctx| {
             ctx.weak_unread_void = keeps;
-            ctx.result_demand = ResultDemands { int, vec: ResultDemand::Unknown };
+            ctx.result_demand = ResultDemands { int, vec: ResultDemand::Unknown, ..ResultDemands::default() };
         });
         let result = &run.facts.interface.result;
         (result.shape.kind, result.shape.evidence, result.candidate.is_some(), run.facts.summary.result.kind)
@@ -2223,7 +2235,8 @@ fn a_value_set_for_the_caller_is_a_result_whoever_reads_it() {
     for demand in [ResultDemand::Unknown, ResultDemand::Unused] {
         let run = win64_with(body, &callees, |ctx| {
             ctx.weak_unread_void = true;
-            ctx.result_demand = ResultDemands { int: demand, vec: ResultDemand::Unknown };
+            ctx.result_demand =
+                ResultDemands { int: demand, vec: ResultDemand::Unknown, ..ResultDemands::default() };
         });
         let result = &run.facts.interface.result;
         assert_eq!((result.shape.kind, result.shape.weak), (ResultKind::Value, false), "{demand:?}");
@@ -2231,7 +2244,11 @@ fn a_value_set_for_the_caller_is_a_result_whoever_reads_it() {
     }
     // gcc and clang drop the result nobody reads: with every caller known, void.
     let run = win64_with(body, &callees, |ctx| {
-        ctx.result_demand = ResultDemands { int: ResultDemand::Unused, vec: ResultDemand::Unknown };
+        ctx.result_demand = ResultDemands {
+            int: ResultDemand::Unused,
+            vec: ResultDemand::Unknown,
+            ..ResultDemands::default()
+        };
     });
     assert_eq!(run.result().kind, ResultKind::Void);
 }

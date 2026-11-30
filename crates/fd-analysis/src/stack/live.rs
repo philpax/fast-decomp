@@ -9,7 +9,7 @@
 
 use fd_ir::{Block, Cfg, Function, Inst, Op};
 
-use super::slots::{Decision, Scan, SiteKind, SiteRec, SpAt};
+use super::slots::{Access, Decision, Scan, SiteKind, SiteRec, SpAt};
 
 /// Liveness keeps three bitsets per block over the slots; past this many words in total it is not
 /// computed and the conservative answers are used (`Liveness::cut_off`).
@@ -121,9 +121,14 @@ impl Liveness {
             while let Some(inst) = cursor {
                 cursor = func.prev_inst(inst);
                 match func.op(inst) {
-                    Op::Load | Op::Store => {
+                    Op::Load | Op::Store | Op::StoreCheckedIf => {
                         if let Some(access) = scan.access(inst) {
-                            apply(&mut self.work, access.slot, access.store);
+                            let (word, bit) = (access.slot as usize / 64, 1u64 << (access.slot % 64));
+                            if kills(scan, access) {
+                                self.work[word] &= !bit;
+                            } else if !access.store {
+                                self.work[word] |= bit;
+                            }
                         }
                     }
                     Op::Call => {
@@ -172,10 +177,10 @@ impl Liveness {
                 cursor = func.prev_inst(inst);
                 if let Some(access) = scan.access(inst) {
                     let (word, bit) = (access.slot as usize / 64, 1u64 << (access.slot % 64));
-                    if access.store {
+                    if kills(scan, access) {
                         gen_row[word] &= !bit;
                         kill_row[word] |= bit;
-                    } else {
+                    } else if !access.store {
                         gen_row[word] |= bit;
                     }
                     continue;
@@ -226,15 +231,10 @@ impl Liveness {
     }
 }
 
-/// A store kills its slot (it overlaps it: an under-approximation of liveness for slots with partial
-/// stores), a load makes it live.
-fn apply(set: &mut [u64], slot: u32, store: bool) {
-    let (word, bit) = (slot as usize / 64, 1u64 << (slot % 64));
-    if store {
-        set[word] &= !bit;
-    } else {
-        set[word] |= bit;
-    }
+/// A partial store does not kill bytes a wider load may read.
+fn kills(scan: &Scan, access: &Access) -> bool {
+    let slot = &scan.slots[access.slot as usize];
+    access.store && !access.checked_write && access.lo <= slot.lo && access.hi >= slot.hi
 }
 
 fn live_slots(set: &[u64]) -> impl Iterator<Item = usize> + '_ {
@@ -250,16 +250,16 @@ fn live_slots(set: &[u64]) -> impl Iterator<Item = usize> + '_ {
     })
 }
 
-/// The lowest start, at or above `sp + shadow`, of a slot live after the call (exact slots on the
-/// entry base only), capped at 0; 0 when the stack pointer is not exact.
+/// The first live byte at or above `sp + shadow` (exact slots on the entry base only), capped at
+/// 0; 0 when the stack pointer is not exact.
 fn area_end(scan: &Scan, sp: SpAt, shadow: i64, live: &[u64]) -> i64 {
     let Some(sp) = sp.exact() else { return 0 };
     let start = sp + shadow;
     // Slots are sorted by position, so the first qualifying live slot is the lowest.
     live_slots(live)
         .map(|i| &scan.slots[i])
-        .find(|slot| slot.base == Some(0) && slot.lo >= start)
-        .map_or(0, |slot| slot.lo.min(0))
+        .find(|slot| slot.base == Some(0) && slot.hi > start)
+        .map_or(0, |slot| slot.lo.max(start).min(0))
 }
 
 /// Marks the live slots that reach below `sp + shadow` (all live slots when `sp` is unknown).

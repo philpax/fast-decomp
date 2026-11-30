@@ -96,6 +96,12 @@ pub enum Stmt {
         addr: ExprId,
         value: ExprId,
     },
+    /// Check all four destination bytes for write permission; store only if `commit` is true.
+    StoreCheckedIf {
+        addr: ExprId,
+        value: ExprId,
+        commit: ExprId,
+    },
     /// A call or an unknown effect, with the variables it defines.
     Effect(EffectId),
     /// An intrinsic that is impure or has several results. `outs` are (result index, variable)
@@ -191,6 +197,8 @@ pub struct Effect {
     pub mem: MemEffect,
     pub reason: UnknownReason,
     pub noreturn: bool,
+    /// `Return`: immediate cleanup in addition to the return address.
+    pub return_pop: u16,
     /// Every register the instruction may change (the oracle is asked for each).
     pub writes: RegSet,
     /// The register snapshot in site order, then arguments that only a fact names; a range of
@@ -210,6 +218,8 @@ pub struct Effect {
     /// A fact says the caller uses no result of the call (never set for a tail call: its
     /// callee's result is the function's own).
     pub void_result: bool,
+    /// A callee presented as returning the IA-32 integer register pair.
+    pub result_pair: Option<[RegId; 2]>,
     /// Provenance, for the unknown-effect mnemonic lookup.
     pub va: Va,
     /// A virtual call (from the call's fact).
@@ -223,6 +233,8 @@ pub struct Effect {
 pub struct Arg {
     /// The snapshot register the value is read from, or [`NO_REG`].
     pub reg: RegId,
+    /// This snapshot value is printed separately from the fact-backed argument list.
+    pub register_input: bool,
     pub value: ExprId,
 }
 

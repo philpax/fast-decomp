@@ -59,14 +59,17 @@ $FD_CORPUS/
            sqlite-gcc-O2-distro sqlite-clang-O2 sqlite-pe-O2.exe sqlite-macho-arm64-O2
            lua-gcc-O2 lua-pe-O2.exe lua-macho-arm64-O2 minigzip-gcc-O2
            pdb/sqlite-pe-O2.pdb pdb/lua-pe-O2.pdb
+           sqlite-gcc-i386-O2 lua-gcc-i386-O2 minigzip-gcc-i386-O2     (optional i386 ELF)
+           sqlite-pe32-O2.exe lua-pe32-O2.exe minigzip-pe32-O2.exe     (optional Windows PE32)
+           sqlite-clang-i386-O2 lua-clang-i386-O2 minigzip-clang-i386-O2 (optional Clang i386 ELF)
   big/     godot-win64.exe openttd-msvc.exe ninja-msvc-nortti.exe   (optional: node bun zig)
   msvc/    openttd-14.1/ openrct2-0.5.7/ gzdoom-4.7.1/ sumatrapdf-3.6.1/ obs-studio-33.0.3/
            (optional: MSVC releases with their PDBs, for ground truth)
   src-msvc/  the sources of msvc/ at the releases' tags                (optional)
 ```
 
-With `FD_CORPUS` set, the tests expect every file of `small/` and `bin/`; `big/`, `msvc/` and
-`src-msvc/` are optional (their files are used when present, and the tests that need them print
+With `FD_CORPUS` set, the standard tests expect the original `small/` and `bin/` files. The IA-32
+builds, `big/`, `msvc/` and `src-msvc/` are optional (their files are used when present, and the tests that need them print
 `skipped: ...` otherwise; no test reads `msvc/` yet).
 Measured: with `small/` and `bin/` rebuilt by the script below (gcc and zig) and an empty
 `big/`, `cargo test --workspace` passed apart from `fd-image`'s `corpus_big`, which required a
@@ -105,6 +108,31 @@ a specific address in a corpus binary can fail: they were written against these 
 One more input of a test, `small/exp-m-macho-arm64-O2/`, is open-decomp's export of the Mach-O
 test program (its imports and exports, used as an independent reading of the format); without
 it, that test is skipped.
+
+### IA-32 builds in `bin/`
+
+The IA-32 tier builds the same SQLite, Lua, and zlib source archives at `-O2`. The ELF
+builds are PIE and require GCC's 32-bit libc headers and linker support. With Zig 0.17.1,
+the same invocation also builds PE32 executables with the MinGW CRT. The existing corpus
+files keep their names, so both widths can share one directory.
+
+```sh
+export FD_CORPUS=/path/to/corpus
+bash scripts/corpus/build.sh --ia32 --zig /path/to/zig "$FD_CORPUS"
+cargo build --release -p fd-cli --locked
+bash scripts/selfcheck_all.sh --tiers bin --arch x86
+cargo test --locked -p fd-pipeline --test corpus selfcheck_passes_on_the_ia32_corpus
+```
+
+Omit `--zig` for ELF32 alone. `--ia32` builds only the supplemental files and can be run
+against an existing corpus or a fresh directory. The CLI selects the ISA and ABI from each
+image. Use the default `--arch all` when checking both widths in `bin/`.
+
+For additional i386 compiler coverage, run `bash scripts/corpus/build.sh --ia32-clang --zig
+/path/to/zig "$FD_CORPUS"`. It builds the same source archives with Zig's Clang, targeting
+`x86-linux-gnu.2.28`. The three linked ELF files retain function symbols and can share `bin/`
+with the GCC and PE32 files. This mode also needs GNU `objcopy`. Add `--ia32` to build both sets
+in one invocation.
 
 ### `big/`: release downloads
 

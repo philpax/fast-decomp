@@ -154,6 +154,39 @@ fn memory_is_sparse_deterministic_and_byte_granular() {
 }
 
 #[test]
+fn read_only_bytes_survive_a_wrapping_store_but_it_is_still_traced() {
+    let func = parsed(
+        "b0:
+  v0:64 = const 0xfffffffffffffffe
+  v1:32 = const 0x12345678
+  store v0, v1
+  v3:32 = load v0
+  v4:64 = zext v3
+  return [r0=v4]
+",
+        "ssa",
+    );
+    let mut memory = Memory::new(1);
+    memory.record_accesses(true);
+    memory.set_read_only(u64::MAX, &[0x7f, 0x45]);
+    memory.set_read_only(0, &[0x4c]);
+    assert!(memory.accesses().is_empty(), "memory setup is not an executed access");
+
+    let mut trace = Trace::new();
+    Interp::new().run(&func, &regs(&[]), &mut memory, &mut HashOracle::new(1), 10, &mut trace);
+    assert_eq!(
+        trace.events[0].kind,
+        EventKind::Store { addr: u64::MAX - 1, value: Value::new(Ty::I32, 0x1234_5678) }
+    );
+    assert_eq!(trace.describe(&trace.events[1], &ISA), "return [r0=0x124c7f78]");
+    assert_eq!(memory.accesses()[0], Access { addr: u64::MAX - 1, len: 4, write: true });
+
+    memory.reset(1);
+    memory.write(u64::MAX, &[0xaa, 0xbb]);
+    assert_eq!(memory.load(u64::MAX, Ty::I16).low_u64(), 0xbbaa);
+}
+
+#[test]
 fn recorded_accesses_show_what_a_run_touched() {
     // A load that feeds nothing and a store, in program order: what a harness needs to decide
     // whether the machine would have faulted.
@@ -827,4 +860,44 @@ fn dropping_clobbered_call_arguments_is_accepted_only_where_asked() {
     // Reordering is a difference.
     let reordered = run(&body.replace("[r1, r2, r3, sp]", "[r2, r1, r3, sp]"));
     assert!(full.first_difference(&reordered, &p1, &ISA).is_some());
+}
+
+#[test]
+fn storecheckedif_denies_read_only_bytes_without_a_permission_map() {
+    let func = parsed(
+        "b0:
+  v0:64 = const 0xffe
+  v1:32 = const 0x12345678
+  v2:1 = getreg zf
+  storecheckedif v0, v1, v2 ; @0x1004
+  trap.bp
+",
+        "reg",
+    );
+    let mut text = String::new();
+    print(&func, &mut text);
+    assert!(text.contains("storecheckedif"), "{text}");
+    let roundtrip = parse(&text, &ISA).unwrap();
+    verify(&roundtrip).unwrap();
+    assert!(func.structural_eq(&roundtrip), "{text}");
+    let mut interp = Interp::new();
+    let mut trace = Trace::new();
+    for commit in [0, 1] {
+        let mut memory = Memory::new(0);
+        memory.write(0xffe, &[0xa5; 4]);
+        memory.set_read_only(0x1001, &[0xb6]);
+        memory.record_accesses(true);
+        interp.run(&roundtrip, &regs(&[(ZF, commit)]), &mut memory, &mut HashOracle::new(0), 100, &mut trace);
+        assert_eq!(
+            trace.events,
+            [
+                Event { va: Va(0x1004), kind: EventKind::WriteCheck { addr: 0xffe, len: 4 } },
+                Event { va: Va(0x1004), kind: EventKind::WriteFault { addr: 0x1001 } },
+            ]
+        );
+        assert!(memory.accesses().is_empty());
+        let mut bytes = [0; 4];
+        memory.read(0xffe, &mut bytes);
+        assert_eq!(bytes, [0xa5, 0xa5, 0xa5, 0xb6]);
+    }
 }

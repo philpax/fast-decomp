@@ -58,6 +58,26 @@ pub enum Abi {
     SysV,
     /// Windows x64 (PE): `long` 32 bits, `wchar_t` unsigned 16, `long double` is a `double`.
     Win64,
+    /// System V i386 (ELF): ILP32, 4-byte scalar alignment, x87 in 12 bytes.
+    SysV32,
+    /// Microsoft x86 (PE): ILP32, 8-byte alignment for `double` and `long long`.
+    Win32,
+}
+
+impl Abi {
+    pub const fn long_bits(self) -> u16 {
+        match self {
+            Self::SysV => 64,
+            Self::SysV32 | Self::Win32 | Self::Win64 => 32,
+        }
+    }
+
+    pub const fn pointer_size(self) -> u32 {
+        match self {
+            Self::SysV32 | Self::Win32 => 4,
+            Self::SysV | Self::Win64 => 8,
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, PartialOrd, Ord)]
@@ -160,6 +180,10 @@ pub struct Record {
     pub declared_size: Option<u64>,
     pub packed: bool,
     pub aligned: Option<u32>,
+    /// Win32 `#pragma pack` setting at the definition (including the default).
+    pub(crate) pack: Option<u32>,
+    /// Alignment that a containing Win32 record may not reduce with `#pragma pack`.
+    pub(crate) required_align: u32,
     /// Set by the layout: `None` when the size is unknown (declared only, or field records only).
     pub size: Option<u64>,
     pub align: u32,
@@ -178,6 +202,27 @@ pub struct Enum {
     pub defined: Option<Loc>,
 }
 
+/// An explicit Win32 calling convention on a project's function signature.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CallingConvention {
+    Cdecl,
+    Stdcall,
+    /// The signature lists the receiver pointer first; there is no implicit parameter.
+    Thiscall,
+    Fastcall,
+}
+
+impl CallingConvention {
+    pub const fn keyword(self) -> &'static str {
+        match self {
+            Self::Cdecl => "__cdecl",
+            Self::Stdcall => "__stdcall",
+            Self::Thiscall => "__thiscall",
+            Self::Fastcall => "__fastcall",
+        }
+    }
+}
+
 /// A parsed function prototype (a `sig` record).
 #[derive(Clone, Debug)]
 pub struct Signature {
@@ -186,6 +231,7 @@ pub struct Signature {
     pub ret: TypeId,
     pub params: Vec<(Option<String>, TypeId)>,
     pub variadic: bool,
+    pub convention: Option<CallingConvention>,
 }
 
 /// Every type of one project, on one ABI.
@@ -213,9 +259,11 @@ pub struct TypeStore {
 fn builtins(abi: Abi) -> Vec<(&'static str, Type)> {
     use Type::*;
     let int = |bits, signed| Int { bits, signed };
-    let long = if abi == Abi::Win64 { 32 } else { 64 };
-    let wchar = if abi == Abi::Win64 { int(16, false) } else { int(32, true) };
-    let long_double = if abi == Abi::Win64 { Float { bits: 64 } } else { Float { bits: 80 } };
+    let long = abi.long_bits();
+    let win = matches!(abi, Abi::Win32 | Abi::Win64);
+    let pointer_bits = (abi.pointer_size() * 8) as u16;
+    let wchar = if win { int(16, false) } else { int(32, true) };
+    let long_double = if win { Float { bits: 64 } } else { Float { bits: 80 } };
     vec![
         ("void", Void),
         ("_Bool", Bool),
@@ -246,11 +294,11 @@ fn builtins(abi: Abi) -> Vec<(&'static str, Type)> {
         ("uint64_t", int(64, false)),
         ("int128_t", int(128, true)),
         ("uint128_t", int(128, false)),
-        ("size_t", int(64, false)),
-        ("ssize_t", int(64, true)),
-        ("ptrdiff_t", int(64, true)),
-        ("intptr_t", int(64, true)),
-        ("uintptr_t", int(64, false)),
+        ("size_t", int(pointer_bits, false)),
+        ("ssize_t", int(pointer_bits, true)),
+        ("ptrdiff_t", int(pointer_bits, true)),
+        ("intptr_t", int(pointer_bits, true)),
+        ("uintptr_t", int(pointer_bits, false)),
         ("wchar_t", wchar),
         ("char16_t", int(16, false)),
         ("char32_t", int(32, false)),
@@ -267,7 +315,7 @@ fn builtins(abi: Abi) -> Vec<(&'static str, Type)> {
         ("ULONGLONG", int(64, false)),
         ("BOOL", int(32, true)),
         ("BOOLEAN", int(8, false)),
-        ("SIZE_T", int(64, false)),
+        ("SIZE_T", int(pointer_bits, false)),
         ("WCHAR", int(16, false)),
     ]
 }
@@ -400,6 +448,8 @@ impl TypeStore {
             declared_size: None,
             packed: false,
             aligned: None,
+            pack: None,
+            required_align: 1,
             size: None,
             align: 1,
             first_seen: loc,
@@ -515,19 +565,24 @@ impl TypeStore {
         if depth > 64 {
             return None;
         }
+        let max_scalar_align = if self.abi == Abi::SysV32 { 4 } else { 16 };
         match self.get(id) {
             Type::Void | Type::Function { .. } => None,
             Type::Bool => Some((1, 1)),
             Type::Int { bits, .. } => {
                 let bytes = u64::from(*bits / 8);
-                Some((bytes, bytes.min(16) as u32))
+                Some((bytes, bytes.min(max_scalar_align) as u32))
             }
+            Type::Float { bits: 80 } if self.abi == Abi::SysV32 => Some((12, 4)),
             Type::Float { bits: 80 } => Some((16, 16)),
             Type::Float { bits } => {
                 let bytes = u64::from(*bits / 8);
-                Some((bytes, bytes as u32))
+                Some((bytes, bytes.min(max_scalar_align) as u32))
             }
-            Type::Pointer { .. } => Some((8, 8)),
+            Type::Pointer { .. } => {
+                let bytes = self.abi.pointer_size();
+                Some((u64::from(bytes), bytes))
+            }
             Type::Array { of, count } => {
                 let (size, align) = self.size_align_depth(*of, depth + 1)?;
                 Some((size.checked_mul((*count)?)?, align))

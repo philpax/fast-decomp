@@ -12,6 +12,7 @@ mod depth;
 mod driver;
 mod explore;
 mod finalize;
+mod iat;
 mod isa;
 mod program;
 mod x86;
@@ -32,6 +33,9 @@ pub struct Options<'a> {
     /// (`Sync` so that `Options` can be handed to a thread pool; it is only called from the
     /// calling thread, once per import.)
     pub noreturn_import: &'a (dyn Fn(&str, Option<&str>) -> bool + Sync),
+    /// An identity-bound Win32 import is proven to preserve the ABI's nonvolatile GPRs
+    /// on return. Used only for PE32 IAT register provenance, not to infer call edges.
+    pub win32_import_preserves_nonvolatile: &'a (dyn Fn(fd_image::Import<'_>) -> bool + Sync),
     /// Says whether a function *defined in the image* with this symbol name never returns
     /// (statically linked `abort`, `__rust_start_panic`...). Name evidence only; `None` relies
     /// on what discovery proves from the code.
@@ -45,7 +49,7 @@ pub struct Options<'a> {
     /// entry points, exports, import stubs and `extra_entries` seed discovery (the "code only"
     /// path every image without such records takes anyway).
     pub use_hints: bool,
-    /// Recover jump tables whose selector the code does not check (a computed goto over a label
+    /// On x86-64, recover jump tables whose selector the code does not check (a computed goto over a label
     /// array, a switch whose default the compiler knew to be unreachable) from where their
     /// plausible entries end. Heuristic: such a table is marked (`JumpTable::bound_proven` is
     /// false, the function reports `has_unproven_table`, a `heuristic` diagnostic names the
@@ -61,6 +65,7 @@ impl Default for Options<'_> {
     fn default() -> Self {
         Options {
             noreturn_import: &default_noreturn_import,
+            win32_import_preserves_nonvolatile: &|_| false,
             noreturn_symbol: None,
             extra_entries: &[],
             debug_entries: &[],
@@ -123,7 +128,7 @@ pub fn default_noreturn_import(name: &str, _library: Option<&str>) -> bool {
 /// Why an image cannot be analysed at all.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum DiscoverError {
-    /// Only x86-64 images are supported so far.
+    /// Function discovery supports x86-64 and IA-32 images.
     UnsupportedArch(Arch),
 }
 
@@ -133,7 +138,7 @@ impl fmt::Display for DiscoverError {
             DiscoverError::UnsupportedArch(arch) => {
                 write!(
                     f,
-                    "unsupported architecture: function discovery handles x86-64 only, the image is {arch:?}"
+                    "unsupported architecture: function discovery handles x86-64 and IA-32, the image is {arch:?}"
                 )
             }
         }
@@ -154,12 +159,14 @@ pub fn discover(image: &Image, options: &Options<'_>) -> Result<Program, Discove
 
 /// [`discover`], also returning how long each phase took.
 pub fn discover_timed(image: &Image, options: &Options<'_>) -> Result<(Program, Timings), DiscoverError> {
-    match image.arch() {
-        Arch::X86_64 => {
-            let mut driver = driver::Driver::<x86::X86>::new(image, options);
-            driver.run(options);
-            Ok(driver.finish())
-        }
-        arch => Err(DiscoverError::UnsupportedArch(arch)),
+    fn run<I: isa::Isa>(image: &Image, options: &Options<'_>) -> (Program, Timings) {
+        let mut driver = driver::Driver::<I>::new(image, options);
+        driver.run(options);
+        driver.finish(options)
+    }
+    match image.arch().x86_bitness() {
+        Some(64) => Ok(run::<x86::X86<64>>(image, options)),
+        Some(32) => Ok(run::<x86::X86<32>>(image, options)),
+        _ => Err(DiscoverError::UnsupportedArch(image.arch())),
     }
 }

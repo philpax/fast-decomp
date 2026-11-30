@@ -71,13 +71,19 @@ fn main() {
     };
     let load = load_start.elapsed();
     let abi = match image.abi() {
-        fd_image::Abi::Win64 => fd_libdata::Abi::Win64,
-        fd_image::Abi::SysV => fd_libdata::Abi::SysV,
-        fd_image::Abi::Darwin => fd_libdata::Abi::DarwinArm64,
+        fd_image::Abi::Win64 => Some(fd_libdata::Abi::Win64),
+        fd_image::Abi::SysV => Some(fd_libdata::Abi::SysV),
+        fd_image::Abi::Darwin => Some(fd_libdata::Abi::DarwinArm64),
+        fd_image::Abi::Win32 | fd_image::Abi::SysV32 => None,
     };
-    let library = fd_libdata::Library::for_abi(abi);
-    let noreturn_import = |name: &str, lib: Option<&str>| library.is_noreturn(name, lib);
-    let noreturn_symbol = |name: &str| library.is_noreturn_symbol(name);
+    let library = abi.map(fd_libdata::Library::for_abi);
+    let noreturn_import = |name: &str, lib: Option<&str>| {
+        library.map_or_else(
+            || fd_discover::default_noreturn_import(name, lib),
+            |library| library.is_noreturn(name, lib),
+        )
+    };
+    let noreturn_symbol = |name: &str| library.is_some_and(|library| library.is_noreturn_symbol(name));
     let options = Options {
         noreturn_import: &noreturn_import,
         noreturn_symbol: Some(&noreturn_symbol),
@@ -155,6 +161,7 @@ fn main() {
 /// are flagged as overlapping.
 fn check_graphs(image: &Image, program: &Program) {
     use iced_x86::{Decoder, DecoderOptions};
+    let bits = image.arch().x86_bitness().expect("discovery succeeded on an x86 image");
     let mut builder = fd_core::FuncGraphBuilder::new();
     let mut graph = fd_core::FuncGraph::new();
     let (mut invalid_graphs, mut bad_blocks, mut blocks, mut instructions) = (0u64, 0u64, 0u64, 0u64);
@@ -178,14 +185,14 @@ fn check_graphs(image: &Image, program: &Program) {
                 bad_blocks += 1;
                 continue;
             };
-            let mut decoder = Decoder::with_ip(64, bytes, block.start.0, DecoderOptions::NONE);
+            let mut decoder = Decoder::with_ip(bits, bytes, block.start.0, DecoderOptions::NONE);
             let mut ok = true;
             while decoder.can_decode() {
                 ok &= !decoder.decode().is_invalid();
                 instructions += 1;
             }
             if let Some(out) = starts.as_mut() {
-                let mut decoder = Decoder::with_ip(64, bytes, block.start.0, DecoderOptions::NONE);
+                let mut decoder = Decoder::with_ip(bits, bytes, block.start.0, DecoderOptions::NONE);
                 while decoder.can_decode() {
                     let _ = writeln!(out, "{:x}", decoder.ip());
                     let _ = decoder.decode();

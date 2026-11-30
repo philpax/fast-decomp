@@ -1,9 +1,12 @@
-//! Virtual calls (CLASSES.md part 2): a call whose target is `load(load(object + d) + 8·k)`,
+//! Virtual calls (CLASSES.md part 2): a call whose target is `load(load(object + d) + pointer_bytes·k)`,
 //! the vtable pointer of `object`'s subobject at `d` and then its slot `k`, with the object (or
 //! a pointer into it) passed as the first argument. Found on the SSA form after simplification;
 //! presentation only, like the rest of the type stage.
 
 use fd_ir::{AbiDesc, Function, Inst, Op, RegId};
+
+use crate::interface::snapshot_value;
+use crate::stack::local_stack_top_store;
 
 use super::infer::{FRAME, TypeScratch, find, is_const};
 use super::{Origin, Types, VirtualCall};
@@ -21,20 +24,18 @@ pub(super) fn virtual_calls(func: &Function, abi: &AbiDesc, s: &mut TypeScratch,
             if !matches!(func.op(call), Op::Call | Op::TailCall) {
                 continue;
             }
-            let args = func.args(call);
-            let regs = func.site_reads(func.inst(call).site());
-            let head = args.len() - regs.len();
-            let Some(&receiver) = regs.iter().position(|&r| r == this_reg).and_then(|i| args.get(head + i))
-            else {
-                continue;
-            };
-            let Some((vptr, slot)) = slot_load(func, args[0]) else { continue };
-            let Some((object, offset)) = constant_offset(func, func.args(vptr)[0]) else { continue };
+            let Some(receiver) = snapshot_value(func, call, this_reg) else { continue };
+            let Some((vptr, slot)) = slot_load(func, func.args(call)[0]) else { continue };
+            let subobject = func.args(vptr)[0];
+            let Some((object, offset)) = constant_offset(func, subobject) else { continue };
             // The object, or a pointer into it (the subobject whose table it is), is `this`.
             let passed = receiver == object
-                || receiver == func.args(vptr)[0]
+                || receiver == subobject
                 || constant_offset(func, receiver).is_some_and(|(base, _)| base == object);
             if !passed {
+                if receiver == vptr && stack_receiver(func, abi, call, subobject) {
+                    out.stack_vcalls.push((call, slot));
+                }
                 continue;
             }
             let exact = stored_vptr(func, abi.sp, vptr, object, offset);
@@ -45,6 +46,17 @@ pub(super) fn virtual_calls(func: &Function, abi: &AbiDesc, s: &mut TypeScratch,
     }
     s.vptr_roots.sort_unstable();
     s.vptr_roots.dedup();
+}
+
+/// In the PE32 stack-receiver pattern, the vptr occupies ECX and a local store must put the
+/// same object that supplied the vptr at pre-call ESP. This proves neither a callee read nor
+/// a purge, and keeps these calls out of class flow's register-receiver model.
+fn stack_receiver(func: &Function, abi: &AbiDesc, call: Inst, subobject: Inst) -> bool {
+    func.isa().ptr_bits == 32
+        && abi.name == "windows-x86"
+        && func.op(call) == Op::Call
+        && func.site(func.inst(call).site()).target.is_none()
+        && local_stack_top_store(func, abi, call).is_some_and(|store| func.args(store)[1] == subobject)
 }
 
 /// The class of each virtual call's object: its view's class (after the views are built).
@@ -112,16 +124,18 @@ fn origin(func: &Function, s: &mut TypeScratch, object: Inst) -> Origin {
     }
 }
 
-/// `load(vptr + 8·k)` (64 bits) of a 64-bit `vptr = load(..)`: (the vptr's load, k).
+/// A pointer-sized `load(vptr + pointer_bytes·k)` of `vptr = load(..)`: (the vptr's load, k).
 fn slot_load(func: &Function, target: Inst) -> Option<(Inst, u32)> {
-    if func.op(target) != Op::Load || func.ty(target).bits() != 64 {
+    let ptr = func.isa().ptr_ty();
+    let stride = i64::from(ptr.bits() / 8);
+    if func.op(target) != Op::Load || func.ty(target) != ptr {
         return None;
     }
     let (vptr, byte) = constant_offset(func, func.args(target)[0])?;
-    if func.op(vptr) != Op::Load || func.ty(vptr).bits() != 64 || byte < 0 || byte % 8 != 0 {
+    if func.op(vptr) != Op::Load || func.ty(vptr) != ptr || byte < 0 || byte % stride != 0 {
         return None;
     }
-    let slot = (byte / 8) as u64;
+    let slot = (byte / stride) as u64;
     (slot < MAX_SLOT).then_some((vptr, slot as u32))
 }
 
@@ -137,19 +151,19 @@ pub(super) fn constant_offset(func: &Function, value: Inst) -> Option<(Inst, i64
         match data.op {
             Op::Add => {
                 let (a, b) = (func.args(v)[0], func.args(v)[1]);
-                if let Some(c) = func.const_u64(b) {
-                    offset = offset.wrapping_add(c as i64);
+                if let Some(c) = crate::signed_const(func, b) {
+                    offset = offset.wrapping_add(c);
                     v = a;
-                } else if let Some(c) = func.const_u64(a) {
-                    offset = offset.wrapping_add(c as i64);
+                } else if let Some(c) = crate::signed_const(func, a) {
+                    offset = offset.wrapping_add(c);
                     v = b;
                 } else {
                     break;
                 }
             }
-            Op::Sub => match func.const_u64(func.args(v)[1]) {
+            Op::Sub => match crate::signed_const(func, func.args(v)[1]) {
                 Some(c) => {
-                    offset = offset.wrapping_sub(c as i64);
+                    offset = offset.wrapping_sub(c);
                     v = func.args(v)[0];
                 }
                 None => break,
@@ -169,21 +183,22 @@ fn stored_vptr(func: &Function, sp: RegId, vptr: Inst, object: Inst, offset: i64
     let frame = |v: Inst| is_stack_pointer(func, sp, v);
     let object_in_frame = is_stack_pointer(func, sp, object);
     // `prev_inst` stays in the block.
+    let width = i64::from(func.isa().ptr_bits / 8);
     let mut cursor = func.prev_inst(vptr);
     while let Some(inst) = cursor {
         cursor = func.prev_inst(inst);
         match func.op(inst) {
-            Op::Store => {
+            op @ (Op::Store | Op::StoreCheckedIf) => {
                 let addr = func.args(inst)[0];
                 let value = func.args(inst)[1];
                 let bytes = i64::from(func.ty(value).bits() / 8);
                 match constant_offset(func, addr) {
                     Some((base, at)) if base == object => {
-                        if at == offset && bytes == 8 {
+                        if op == Op::Store && at == offset && bytes == width {
                             return func.const_u64(value).filter(|&c| c != 0);
                         }
                         // Disjoint bytes of the same object.
-                        if at.saturating_add(bytes) <= offset || at >= offset.saturating_add(8) {
+                        if at.saturating_add(bytes) <= offset || at >= offset.saturating_add(width) {
                             continue;
                         }
                         return None;

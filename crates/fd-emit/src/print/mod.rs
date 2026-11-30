@@ -102,7 +102,7 @@ pub(crate) fn is_identifier(name: &str) -> bool {
     text::is_identifier(name)
 }
 
-pub(crate) use self::expr::names_address;
+pub(crate) use self::expr::{names_address, signed_at_width};
 
 pub(crate) fn print(input: &EmitInput<'_>, ast: &Ast, out: &mut String, scratch: &mut PrintScratch) {
     scratch.body.clear();
@@ -346,6 +346,10 @@ impl Printer<'_> {
 
     // ---- the head: comment, signature, declarations ----
 
+    fn return_pair(&self) -> Option<[RegId; 2]> {
+        crate::lower::ia32_pair(self.input.abi, self.facts.result?.regs)
+    }
+
     fn return_shape(&self) -> Returns {
         let ast = self.ast;
         if let Some(result) = self.facts.result {
@@ -528,7 +532,10 @@ impl Printer<'_> {
                 }
             }
         }
-        if !self.out.ends_with('*') {
+        if let Some(label) = self.input.names.function_convention() {
+            use std::fmt::Write as _;
+            let _ = write!(self.out, " /* {label} */ ");
+        } else if !self.out.ends_with('*') {
             self.out.push(' ');
         }
         self.function_name();
@@ -540,6 +547,11 @@ impl Printer<'_> {
                 for (index, param) in params.iter().enumerate() {
                     if core::mem::replace(&mut any, true) {
                         self.out.push_str(", ");
+                    }
+                    if let ParamLoc::Reg(reg) = param.loc
+                        && self.facts.custom_params.contains(reg)
+                    {
+                        write_reg_comment(self.out, "in ", isa.reg_name(reg));
                     }
                     let input =
                         ast.inputs.iter().copied().find(|&var| ast.vars[var].param == Some(index as u32));
@@ -560,7 +572,12 @@ impl Printer<'_> {
                         (None, None, loc) => {
                             let bits = match loc {
                                 ParamLoc::Reg(reg) => isa.reg_ty(reg).map_or(64, |ty| ty.bits()),
-                                ParamLoc::Stack(_) => u32::from(isa.ptr_bits),
+                                ParamLoc::Stack(_) => match param.ty {
+                                    Some(TypeHint::Int { bits, .. } | TypeHint::Bits(bits)) => {
+                                        u32::from(bits)
+                                    }
+                                    _ => 8 * abi.stack_slot_bytes,
+                                },
                             };
                             self.hint_type(param.ty, bits);
                             if !self.out.ends_with('*') {
@@ -785,8 +802,8 @@ impl Printer<'_> {
         }
         // A pointer read from memory: through a pointer type of alignment 1, `void *` too.
         if let crate::ast::Expr::Load(addr) = ast.expr(value)
-            && ast.ty(value).bits() == 64
-            && !self.place(addr, 64, false)
+            && ast.ty(value) == self.input.func.isa().ptr_ty()
+            && !self.place(addr, ast.ty(value).bits(), false)
             && self.vptr_at(addr).is_none()
         {
             self.out.push_str("*(ptr_u *)");
@@ -928,6 +945,15 @@ impl Printer<'_> {
                 self.out.push(';');
             }
             Stmt::Store { addr, value } => self.store(addr, value, node.va),
+            Stmt::StoreCheckedIf { addr, value, commit } => {
+                self.out.push_str("__store_checked_if32((uintptr_t)(");
+                self.expr(addr, Want::Z, Ctx::NONE);
+                self.out.push_str("), ");
+                self.expr(value, Want::Z, Ctx::NONE);
+                self.out.push_str(", ");
+                self.condition(commit, Ctx::NONE);
+                self.out.push_str(");");
+            }
             Stmt::Effect(effect) => self.effect_stmt(&ast.effects[effect]),
             Stmt::Exit(effect) => self.exit(&ast.effects[effect]),
             Stmt::Intrinsic { id: intrinsic, args, outs } => {
@@ -1089,11 +1115,11 @@ impl Printer<'_> {
             text::dec(self.out, u64::from(bits / 8));
             return self.out.push_str(");");
         }
-        if bits == 64
+        if bits == u32::from(self.input.func.isa().ptr_bits)
             && !float
             && let Some((var, fact)) = self.vptr_at(addr)
         {
-            // A vtable pointer installed (a constructor or destructor): the same 8 bytes,
+            // A vtable pointer installed (a constructor or destructor): the same bytes,
             // through the class layout's pointer member.
             let member = fact.member;
             self.var_name(var);
@@ -1101,6 +1127,10 @@ impl Printer<'_> {
             self.out.push_str(member);
             self.out.push_str(" = (void *)");
             self.pointer(value);
+        } else if let Some(pointee) = expr::pointer_param(self.ast, self.input, addr, bits) {
+            self.place(addr, bits, true);
+            self.out.push_str(" = ");
+            self.as_pointer(pointee, value);
         } else if float && self.float_place(addr, bits, true) {
             self.out.push_str(" = ");
             self.expr(value, Want::F, Ctx::NONE);
@@ -1199,10 +1229,11 @@ impl Printer<'_> {
     /// One half of a split store: `half` bits at `offset` bytes after `addr`, named when a
     /// field or a frame scalar is exactly there.
     fn half_store(&mut self, addr: ExprId, offset: u64, half: u32, value: Half) {
-        let pointer = match value {
-            Half::Expr(e) => self.s.reprs.get(e.index()) == Some(&Repr::P),
-            Half::Const(imm) => half == 64 && expr::is_symbol(self.input, imm, 64),
-        };
+        let pointer = half == u32::from(self.input.func.isa().ptr_bits)
+            && match value {
+                Half::Expr(e) => self.s.reprs.get(e.index()) == Some(&Repr::P),
+                Half::Const(imm) => expr::is_symbol(self.input, imm, half),
+            };
         let float = matches!(value, Half::Expr(e) if self.s.reprs.get(e.index()) == Some(&Repr::F));
         // A field or frame scalar the text names has an integer type: the half converts to it
         // like any stored value (a pointer cast, a float's bits).
@@ -1210,7 +1241,7 @@ impl Printer<'_> {
         if !named {
             self.out.push_str("*(");
             self.out.push_str(match (half, pointer, float) {
-                (64, true, _) => "ptr_u",
+                (_, true, _) => "ptr_u",
                 (64, _, true) => "double_u",
                 (32, _, true) => "float_u",
                 (64, ..) => "uint64_u",
@@ -1225,7 +1256,13 @@ impl Printer<'_> {
             Half::Expr(e) if pointer => self.pointer_value(e),
             Half::Expr(e) => self.expr(e, if float { Want::F } else { Want::Int }, Ctx::NONE),
             Half::Const(imm) if pointer => {
-                self.out.push_str(if named { "(uint64_t)" } else { "(void *)" });
+                if named {
+                    self.out.push('(');
+                    self.out.push_str(unsigned_type(half));
+                    self.out.push(')');
+                } else {
+                    self.out.push_str("(void *)");
+                }
                 self.natural_constant(imm);
             }
             Half::Const(imm) => text::unsigned(self.out, imm, false),
@@ -1313,7 +1350,34 @@ impl Printer<'_> {
             self.out.push_str(");");
             return;
         }
-        if let Some(out) = effect.primary.and_then(|index| ast.effect_outs(effect).get(index as usize))
+        if let Some(pair) = effect.result_pair {
+            let outs = ast.effect_outs(effect);
+            let [lo, hi] = pair.map(|reg| outs.iter().find(|out| out.reg == reg && out.var.is_some()));
+            match (lo, hi) {
+                (Some(lo), Some(hi)) => {
+                    self.out.push_str("__unpack_regs(");
+                    self.call(effect);
+                    self.out.push_str(", /*eax*/ ");
+                    self.var_name(lo.var);
+                    self.out.push_str(", /*edx*/ ");
+                    self.var_name(hi.var);
+                    self.out.push(')');
+                }
+                (Some(out), None) | (None, Some(out)) => {
+                    self.var_name(out.var);
+                    self.out.push_str(" = ");
+                    if let VarClass::Pointer(pointee) = ast.vars[out.var].class {
+                        self.out.push('(');
+                        self.pointer_type(pointee);
+                        self.out.push(')');
+                    }
+                    self.out.push_str("(uint32_t)");
+                    self.call(effect);
+                    self.out.push_str(if lo.is_some() { ".reg[0]" } else { ".reg[1]" });
+                }
+                (None, None) => self.call(effect),
+            }
+        } else if let Some(out) = effect.primary.and_then(|index| ast.effect_outs(effect).get(index as usize))
             && out.var.is_some()
         {
             self.var_name(out.var);
@@ -1332,8 +1396,10 @@ impl Printer<'_> {
                 }
                 _ => {}
             }
+            self.call(effect);
+        } else {
+            self.call(effect);
         }
-        self.call(effect);
         self.out.push(';');
         if effect.noreturn {
             self.out.push_str(" /* does not return */");
@@ -1379,6 +1445,11 @@ impl Printer<'_> {
         let ast = self.ast;
         let isa = self.input.func.isa();
         let args = ast.effect_args(effect);
+        if effect.return_pop != 0 {
+            self.out.push_str("/* ret pops ");
+            text::dec(self.out, u64::from(effect.return_pop));
+            self.out.push_str(" argument bytes */ ");
+        }
         match effect.kind {
             EffectKind::Return => match self.returns {
                 Returns::Nothing => self.out.push_str("return;"),
@@ -1427,6 +1498,23 @@ impl Printer<'_> {
                 }
                 Returns::Several => {
                     self.out.push_str("return __regs(");
+                    if let Some(pair) = self.return_pair() {
+                        for (i, reg) in pair.into_iter().enumerate() {
+                            if i != 0 {
+                                self.out.push_str(", ");
+                            }
+                            write_reg_comment(self.out, "", isa.reg_name(reg));
+                            match args.iter().find(|arg| arg.reg == reg) {
+                                Some(arg) => self.reg_word(arg.value),
+                                None => {
+                                    self.out.push_str("__clobbered_");
+                                    self.out.push_str(isa.reg_name(reg));
+                                }
+                            }
+                        }
+                        self.out.push_str(");");
+                        return;
+                    }
                     let mut any = false;
                     for &index in ast.effect_shown(effect) {
                         let Some(arg) = args.get(index as usize) else { continue };
@@ -1447,6 +1535,22 @@ impl Printer<'_> {
                 if self.returns == Returns::Nothing || effect.void_result {
                     self.call(effect);
                     self.out.push_str("; return;");
+                } else if self.return_pair().is_some() {
+                    if effect.result_pair.is_some() {
+                        self.out.push_str("return ");
+                        self.call(effect);
+                        self.out.push(';');
+                    } else {
+                        // A tail transfer preserves the machine result, even if the target's
+                        // pseudocode prototype is unavailable.
+                        self.out.push_str("return __tailcall_regs(");
+                        self.call(effect);
+                        self.out.push_str(");");
+                    }
+                } else if let (Some(pair), Returns::Reg(reg)) = (effect.result_pair, self.returns) {
+                    self.out.push_str("return (uint32_t)");
+                    self.call(effect);
+                    self.out.push_str(if reg == pair[1] { ".reg[1];" } else { ".reg[0];" });
                 } else if self.returns == Returns::Several {
                     self.out.push_str("return __tailcall(");
                     self.call(effect);

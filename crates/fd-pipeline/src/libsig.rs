@@ -203,7 +203,7 @@ pub(crate) fn recognize(
     messages: &mut Vec<String>,
     keep: bool,
 ) -> Option<Recognition> {
-    if options.off {
+    if options.off || image.arch() != fd_image::Arch::X86_64 {
         return None;
     }
     let clock = Instant::now();
@@ -327,6 +327,9 @@ pub fn build_from_pdb(
     origin: &str,
 ) -> Result<(Builder, BuildStats), String> {
     let image = session.image();
+    if image.arch() != fd_image::Arch::X86_64 {
+        return Err("library signature generation requires x86-64".into());
+    }
     let program = session.program();
     let (info, modules) = read_pdb(image, pdb)?;
     let names = fd_libid::build::names_by_address(&info);
@@ -377,6 +380,9 @@ pub fn build_from_symbols(
     origin: &str,
 ) -> Result<(Builder, BuildStats), String> {
     let image = session.image();
+    if image.arch() != fd_image::Arch::X86_64 {
+        return Err("library signature generation requires x86-64".into());
+    }
     let program = session.program();
     let mut defined = rustc_hash::FxHashSet::default();
     for path in archives {

@@ -399,6 +399,9 @@ pub struct ClassIndex {
 impl ClassIndex {
     /// Builds the model (see `docs/internals/CLASSES.md`); runs on the current rayon pool.
     pub fn build(input: &Input<'_>) -> ClassIndex {
+        if input.image.arch() != fd_image::Arch::X86_64 {
+            return ClassIndex::default();
+        }
         build::build(input)
     }
 
